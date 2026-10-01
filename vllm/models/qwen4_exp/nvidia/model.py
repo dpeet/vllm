@@ -14,6 +14,7 @@ from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -89,6 +90,7 @@ from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
+from .ple_disk import Qwen4ExpPLEDiskEmbedding
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention
 
@@ -140,6 +142,31 @@ def _remap_qsa_cache_scale_name(
         if mapped_suffix is not None:
             return f"{name[: marker_start + len(marker)]}{mapped_suffix}"
     return name
+
+
+logger = init_logger(__name__)
+
+
+def verify_ple_disk_tables_loaded(model: nn.Module) -> None:
+    """Fail closed if a disk-backed FP8 PLE table never got its global scale.
+
+    Runs after the full weight stream because a table's tensors can span
+    several checkpoint files, so its load_weights is called once per file.
+    """
+    verified = 0
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpPLEDiskEmbedding):
+            module.verify_loaded()
+            verified += 1
+            # Logged so the boot log shows the hook ran; a skipped hook would
+            # otherwise look the same as a passing one.
+            logger.info(
+                "PLE disk: post-load verify OK (fp8=%s, weight_scale=%s)",
+                module.is_fp8,
+                float(module.weight_scale) if module.is_fp8 else "n/a",
+            )
+    if verified == 0:
+        logger.info("PLE disk: post-load verify found no disk-backed PLE table")
 
 
 _QWEN4_EXP_IGNORED_MISSING_SUFFIXES = [
@@ -979,6 +1006,9 @@ class Qwen4ExpForCausalLM(
         )
         return loader.load_weights(weights, mapper=mapper)
 
+    def process_weights_after_loading(self) -> None:
+        verify_ple_disk_tables_loaded(self)
+
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
@@ -1102,6 +1132,7 @@ class Qwen4ExpForConditionalGeneration(
                 torch.zeros_like(embed, device=self.visual.device)
                 for embed in self.deepstack_input_embeds
             ]
+        verify_ple_disk_tables_loaded(self)
 
     def embed_input_ids(
         self,

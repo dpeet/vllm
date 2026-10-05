@@ -1257,7 +1257,7 @@ def safetensors_weights_iterator(
                     param = f.get_tensor(name)
                     if is_unused_weight is not None:
                         # A filtered load reads a few GiB of a large checkpoint
-                        # (the Qwen4Exp MTP draft: 4.88 GiB), and on GB10 an H2D
+                        # (the Qwen4Exp MTP draft: 2.51 GiB), and on GB10 an H2D
                         # copy straight from an mmap view faults page by page
                         # inside the driver copy (~150 MB/s, 34 s for the draft).
                         # Cloning first faults the pages on the CPU (~2.2 GiB/s,

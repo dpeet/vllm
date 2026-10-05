@@ -618,6 +618,12 @@ class Qwen4ExpMTP(
             full.mul_(scale)
         return full
 
+    # The draft keeps 2.51 GiB of the 55 GiB in its three files (most of it in the
+    # 50 GiB model-fp8-mtp-ple.safetensors), so it loads through the lazy mmap
+    # iterator even when the target uses instanttensor/fastsafetensors, which read
+    # whole files (~26 s and the boot's MemAvailable low under instanttensor).
+    load_filtered_weights_lazily = True
+
     @classmethod
     def is_unused_checkpoint_weight(cls, name: str) -> bool:
         # lm_head and embed_tokens are shared from the target model.

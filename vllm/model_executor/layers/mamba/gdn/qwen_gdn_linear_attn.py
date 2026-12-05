@@ -448,8 +448,8 @@ def fi_chunk_gated_delta_rule(
     g = g.squeeze(0).contiguous()
     beta = beta.squeeze(0).contiguous()
     fi_state = initial_state.to(torch.float32)
-    # Like FlashInfer's own API, g is the already-exponentiated gate;
-    # fused_post_conv_prep emits it directly (output_g_exp=True).
+    # speed-s3 arm G: production's (a0371cbd4c) gate convention restored:
+    # callers pass log-space g and the wrapper exponentiates with torch.exp.
     fi_g = g.to(torch.float32)
     fi_beta = beta.to(torch.float32)
     # cu_seqlens goes through as is: FlashInfer accepts int32 and int64.
@@ -457,7 +457,7 @@ def fi_chunk_gated_delta_rule(
         q=q,
         k=k,
         v=v,
-        g=fi_g,
+        g=torch.exp(fi_g),
         beta=fi_beta,
         initial_state=fi_state,
         output_final_state=output_final_state,
@@ -526,9 +526,6 @@ class ChunkGatedDeltaRule(CustomOp):
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
     ):
-        # g is in log space in this dispatch layer (shared with the Triton/FLA
-        # backends); FlashInfer takes exp(g), so exp here.
-        g = torch.exp(g.to(torch.float32))
         o, final_state = fi_chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -1850,9 +1847,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output. A single sequence under `use_cp="auto"` takes the CP route
         wherever the heuristic can pick it; `use_cp=False` forces the other.
         """
-        # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
-        # takes exp(g).
-        g = torch.exp(g.to(torch.float32))
         # Checkpoints with and without slots compile separately.
         checkpoint_configs: list[tuple[torch.Tensor | None, ...]] = [(None, None)]
         if self._exports_checkpoints:
@@ -2104,7 +2098,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 dt_bias=self.dt_bias,
                 num_k_heads=self.num_k_heads // self.tp_size,
                 head_dim=self.head_k_dim,
-                output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                output_g_exp=False,  # speed-s3 arm G: production's convention
                 beta_scale=self.beta_scale,
             )
         elif attn_metadata.num_prefills > 0:
@@ -2180,7 +2174,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     head_k_dim=self.head_k_dim,
                     head_v_dim=self.head_v_dim,
                     apply_l2norm=True,
-                    output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                    output_g_exp=False,  # speed-s3 arm G: production's convention
                     beta_scale=self.beta_scale,
                 )
             (

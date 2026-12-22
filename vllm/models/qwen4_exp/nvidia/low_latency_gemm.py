@@ -8,11 +8,15 @@ standard linear implementation.
 """
 
 import functools
+import json
+import os
+from typing import Any
 
 import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     SkinnyGemmConfig,
     row_stride_ok,
@@ -25,6 +29,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # GDN fused QKVZ projection, TP=4.
@@ -1052,6 +1058,121 @@ QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
 }
 
+EXTRA_GEMM_PLANS_ENV = "QWEN4EXP_EXTRA_GEMM_PLANS"
+# Inclusive range of every field an extra plan may set. `m` stops where the
+# skinny kernel does; the rest only has to exclude typos.
+_EXTRA_PLAN_RANGES = {
+    "n": (1, 1 << 20),
+    "k": (1, 1 << 20),
+    "m": (1, 16),
+    "block_size": (32, 512),
+    "outputs_per_block": (1, 16),
+    "k_unroll": (1, 16),
+    "vector_width": (1, 8),
+    "static_k": (1, 1 << 20),
+}
+_EXTRA_PLAN_REQUIRED = ("n", "k", "m", "block_size", "outputs_per_block")
+
+GemmPlans = dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    entry = dict(pairs)
+    if len(entry) != len(pairs):
+        raise ValueError(f"duplicate key in {[key for key, _ in pairs]}")
+    return entry
+
+
+def parse_extra_gemm_plans(raw: str) -> GemmPlans:
+    """Parse QWEN4EXP_EXTRA_GEMM_PLANS, a JSON list of plan entries.
+
+    Each entry is `{"n", "k", "m", "block_size", "outputs_per_block"}` plus
+    optional `k_unroll`, `vector_width` and `static_k` (SkinnyGemmConfig's
+    defaults otherwise). Anything the kernel could not run raises, because a
+    dropped or half-read entry would look like a plan that did not help.
+    """
+
+    def fail(message: str) -> ValueError:
+        return ValueError(f"{EXTRA_GEMM_PLANS_ENV}: {message}")
+
+    try:
+        entries = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+    except ValueError as e:
+        raise fail(f"not valid JSON: {e}") from None
+    if not isinstance(entries, list):
+        raise fail(f"expected a JSON list, got {type(entries).__name__}")
+
+    plans: GemmPlans = {}
+    for index, entry in enumerate(entries):
+        where = f"entry {index} {entry!r}"
+        if not isinstance(entry, dict):
+            raise fail(f"{where} is not an object")
+        if unknown := sorted(set(entry) - set(_EXTRA_PLAN_RANGES)):
+            raise fail(f"{where} has unknown fields {unknown}")
+        if missing := [name for name in _EXTRA_PLAN_REQUIRED if name not in entry]:
+            raise fail(f"{where} lacks {missing}")
+        for name, value in entry.items():
+            low, high = _EXTRA_PLAN_RANGES[name]
+            # `type` instead of isinstance, because bool is an int.
+            if type(value) is not int or not low <= value <= high:
+                raise fail(f"{where}: {name} must be an integer in [{low}, {high}]")
+
+        fields = dict(entry)
+        n, k, m = (fields.pop(name) for name in ("n", "k", "m"))
+        config = SkinnyGemmConfig(num_rows=m, **fields)
+        k_tile = config.block_size * config.vector_width
+        if config.block_size % 32:
+            raise fail(f"{where}: block_size must be a multiple of 32")
+        if config.vector_width not in (1, 2, 4, 8):
+            raise fail(f"{where}: vector_width must be 1, 2, 4 or 8")
+        if n % config.outputs_per_block:
+            raise fail(f"{where}: n must be divisible by outputs_per_block")
+        if k % k_tile:
+            raise fail(f"{where}: k must be divisible by block_size * vector_width")
+        if config.static_k is not None and (
+            config.static_k != k or config.static_k < 2 * k_tile
+        ):
+            raise fail(f"{where}: static_k must equal k and hold at least two tiles")
+        shape_plans = plans.setdefault((n, k), {})
+        if m in shape_plans:
+            raise fail(f"{where} repeats (n, k, m) = {(n, k, m)}")
+        shape_plans[m] = config
+    return plans
+
+
+@functools.cache
+def _extra_gemm_plans() -> GemmPlans:
+    """The parsed environment variable, read once per process; empty when unset."""
+    raw = os.environ.get(EXTRA_GEMM_PLANS_ENV, "").strip()
+    if not raw:
+        return {}
+    plans = parse_extra_gemm_plans(raw)
+    logger.info(
+        "%s: %d extra skinny GEMM plan entries for shapes %s",
+        EXTRA_GEMM_PLANS_ENV,
+        sum(map(len, plans.values())),
+        sorted(plans),
+    )
+    return plans
+
+
+@functools.cache
+def _merge_extra_gemm_plans(capability: tuple[int, int] | None) -> GemmPlans:
+    table = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability, {})
+    extra = _extra_gemm_plans()
+    return table | {
+        shape: table.get(shape, {}) | shape_plans
+        for shape, shape_plans in extra.items()
+    }
+
+
+def _device_gemm_plans() -> GemmPlans:
+    """The running device's plans, with any extra entries taking precedence."""
+    capability = current_platform.get_device_capability()
+    if _extra_gemm_plans():
+        return _merge_extra_gemm_plans(capability)
+    return QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability, {})
+
 
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
     return tensor.dim() == 2 and tensor.stride() == (tensor.shape[1], 1)
@@ -1102,9 +1223,7 @@ def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor
 
 
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
+    plans = _device_gemm_plans()
     plan = plans.get((weight.shape[0], weight.shape[1]))
     config = None if plan is None else plan.get(x.shape[0])
     if (
@@ -1149,9 +1268,7 @@ def enable_qwen4_exp_low_latency_gemm(
     module: nn.Module,
     dtype: torch.dtype,
 ) -> None:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
+    plans = _device_gemm_plans()
     if dtype != torch.bfloat16 or not plans:
         return
     if not shape_dynamic_skinny_gemm.is_available():

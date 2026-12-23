@@ -29,6 +29,9 @@ import torch
 HC, TOP_K = 4, 10
 CLUSTERS = 16  # partial sums per output value
 MAX_ROWS = 32
+# With 64 registers a thread, two CTAs fit an SM: a cluster needs eight SMs of one
+# GPC at once, and 16 clusters do not find 128 free SMs on every card.
+DOWN_THREADS = 384
 
 BOUNDARY_SRC = r"""
 #ifndef HOST
@@ -448,6 +451,7 @@ def defines(key: Key) -> list[str]:
         f"-DHC={HC}",
         f"-DTOP_K={TOP_K}",
         f"-DCLUSTERS={CLUSTERS}",
+        "-maxrregcount=64",
     ]
 
 
@@ -495,12 +499,15 @@ def _launch(fn: Any, grid: int, block: int, stream: int, args: tuple) -> None:
     cluster.id = kinds.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
     dim = cluster.value.clusterDim
     dim.x, dim.y, dim.z = 8, 1, 1
+    split = cu.CUlaunchAttribute()
+    split.id = kinds.CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+    split.value.sharedMemCarveout = 100
     config = cu.CUlaunchConfig()
     config.gridDimX, config.gridDimY, config.gridDimZ = grid, 1, 1
     config.blockDimX, config.blockDimY, config.blockDimZ = block, 1, 1
     config.sharedMemBytes = 0
     config.hStream = cu.CUstream(stream)
-    config.attrs, config.numAttrs = [pdl, cluster], 2
+    config.attrs, config.numAttrs = [pdl, cluster, split], 3
     (err,) = cu.cuLaunchKernelEx(config, fn, ctypes.addressof(addresses), 0)
     if err != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"HC boundary launch failed: {err}")
@@ -559,7 +566,7 @@ def hc_boundary(
     weights, ids = routes if routes is not None else (None, None)
     args = (block, weights, ids, residual, injection, shared, shared_gate)
     args += (norm_weight, w_down, out, scaled, sums, rows, injection.stride(0))
-    _launch(down, width // 80, 512, stream, args)
+    _launch(down, width // 80, DOWN_THREADS, stream, args)
     args = (sums, scaled, w_up, mixed, logits, rows)
     _launch(up, hidden // 16, 128 * key[1], stream, args)
     return out, mixed, logits

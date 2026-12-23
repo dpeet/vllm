@@ -688,6 +688,14 @@ def _hc_combine_norm_kernel(
         res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
         w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
 
+    takes, weights = (), ()
+    if route_w_ptr is not None:
+        # The expert GEMMs in between have waited for the routes' writer, so
+        # these loads may go ahead of the wait too.
+        for k in tl.static_range(TOP_K):
+            takes += (tl.load(route_id_ptr + row * TOP_K + k) >= 0,)
+            weights += (tl.load(route_w_ptr + row * TOP_K + k),)
+
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
         # Early at every M on purpose: neutral at large M, faster at small M.
@@ -700,16 +708,20 @@ def _hc_combine_norm_kernel(
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + stream)
     if route_w_ptr is not None:
-        # moe_fused_mul_sum's loop, rounded as its stored output is.
+        # moe_fused_mul_sum's sum, rounded as its stored output is. All loads
+        # go out before the first use, because a warp stalls at each use.
+        routed = ()
+        for k in tl.static_range(TOP_K):
+            routed += (
+                tl.load(
+                    block_ptr + row * stride_block + k * HC_DIM + offs_inner,
+                    mask_inner & takes[k],
+                    other=0.0,
+                ),
+            )
         acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
         for k in tl.static_range(TOP_K):
-            if tl.load(route_id_ptr + row * TOP_K + k) >= 0:
-                a = tl.load(
-                    block_ptr + row * stride_block + k * HC_DIM + offs_inner,
-                    mask_inner,
-                    other=0.0,
-                )
-                acc += a.to(tl.float32) * tl.load(route_w_ptr + row * TOP_K + k)
+            acc += routed[k].to(tl.float32) * weights[k]
         block = acc.to(block_ptr.dtype.element_ty)
     else:
         block = tl.load(

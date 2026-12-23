@@ -411,6 +411,7 @@ class DefaultModelLoader(BaseModelLoader):
                     "lazy",
                     local_expert_ids=self.local_expert_ids,
                     is_unused_weight=source.is_unused_weight,
+                    clone_lazy_tensors=source.load_filtered_weights_lazily,
                 )
             elif load_format == "fastsafetensors":
                 weights_iterator = fastsafetensors_weights_iterator(

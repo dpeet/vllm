@@ -332,8 +332,13 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             self.hc_count,
+            # An injection comes from the mix that followed the residual, so its
+            # producer is done. Without one (first MTP layer) the residual may
+            # come from the kernel right in front of this one.
             preload=(
-                self._combine_preload and hidden_states.shape[0] <= SM90_PRELOAD_MAX_M
+                self._combine_preload
+                and prev_injection is not None
+                and hidden_states.shape[0] <= SM90_PRELOAD_MAX_M
             ),
         )
         if self.after_combine is not None:

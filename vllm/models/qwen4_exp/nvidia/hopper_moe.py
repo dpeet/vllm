@@ -57,6 +57,8 @@ MAX_ROWS = 32
 EARLY_MAX_ROWS = 16
 NUM_EXPERTS = 512
 TOP_K = 10
+# Expert tiles may also cover prefill batches, which the route kernel does not.
+MAX_TILE_ROWS = 1 << 16
 
 # sublayer -> (first row count, last row count, Humming tuning config)
 ExpertTiles = dict[str, list[tuple[int, int, dict[str, Any]]]]
@@ -372,7 +374,12 @@ def parse_expert_tiles(raw: str) -> ExpertTiles:
                 raise fail(
                     f"{name} entry {entry!r} is not [first, last, plan]"
                 ) from None
-            if not rows or first < 1 or last > MAX_ROWS or covered.intersection(rows):
+            if (
+                not rows
+                or first < 1
+                or last > MAX_TILE_ROWS
+                or covered.intersection(rows)
+            ):
                 raise fail(
                     f"{name} rows {first} to {last} are empty, taken or too many"
                 )

@@ -532,7 +532,9 @@ def frequent_ids(size: int) -> torch.Tensor | None:
     mask = _MASKS.get(size)
     if mask is None:
         return None
-    packed = zlib.decompress(base64.b85decode(mask))
-    byte = torch.frombuffer(bytearray(packed), dtype=torch.uint8)
-    bits = byte[:, None] >> torch.arange(7, -1, -1, dtype=torch.uint8) & 1
-    return bits.flatten().nonzero().squeeze(1)
+    packed = bytearray(zlib.decompress(base64.b85decode(mask)))
+    # Models are built under a default device, which may be the GPU or meta.
+    with torch.device("cpu"):
+        byte = torch.frombuffer(packed, dtype=torch.uint8)
+        bits = byte[:, None] >> torch.arange(7, -1, -1, dtype=torch.uint8) & 1
+        return bits.flatten().nonzero().squeeze(1)

@@ -187,6 +187,10 @@ def _humming_fp8_weight_schema(
 
 
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
+    # Up to this many input rows, launch the input processing with PDL. Set it
+    # only together with `use_pdl` in the GEMMs' tuning tables.
+    activation_early_max_rows = 0
+
     @staticmethod
     def prepare_mxfp4_weights(
         layer: torch.nn.Module,
@@ -426,6 +430,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             expert_tokens=expert_tokens if layout == "grouped_mask" else None,
             scatter_idx=scatter_idx,
             num_valid_tokens=num_valid_tokens,
+            # None leaves it to Humming's heuristics.
+            use_pdl=inputs.size(0) <= self.activation_early_max_rows or None,
             **activation_kwargs,
         )
         input_scale = group_scales if mode.has_group_scale else token_scales

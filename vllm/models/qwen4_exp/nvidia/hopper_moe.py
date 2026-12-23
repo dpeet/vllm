@@ -9,9 +9,11 @@ environment, which falls back to `_DEFAULTS`:
 - `QWEN4EXP_FUSED_ROUTE`: top-k, block alignment and token sort in one launch.
 - `QWEN4EXP_FUSED_REDUCE`: the routed weighted sum runs inside the next
   HyperConnection combine+norm instead of as its own launch.
+- `QWEN4EXP_EXPERT_EARLY`: the expert GEMMs and the activation between them
+  launch while the kernel before each one still runs (PDL).
 - `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs.
 
-The first two are written to be bit-identical to the kernels they replace.
+All but the last are written to be bit-identical to the kernels they replace.
 """
 
 import ctypes
@@ -39,6 +41,7 @@ logger = init_logger(__name__)
 _DEFAULTS = {
     "QWEN4EXP_FUSED_ROUTE": "1",
     "QWEN4EXP_FUSED_REDUCE": "1",
+    "QWEN4EXP_EXPERT_EARLY": "1",
     "QWEN4EXP_EXPERT_TILES": "0",
 }
 
@@ -61,6 +64,7 @@ ROUTE_SRC = r"""
 #define MAX_ROUTES (MAX_ROWS * TOP_K)
 #ifndef GRID_WAIT
 #define GRID_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define GRID_TRIGGER() asm volatile("griddepcontrol.launch_dependents;")
 #endif
 
 __device__ __forceinline__ bool not_finite(float x) {
@@ -83,6 +87,8 @@ extern "C" __global__ void qwen4_exp_route(
   const unsigned full = 0xffffffffu;
 
   GRID_WAIT();
+  // Lets an expert GEMM with PDL set up; it reads the routes after its own wait.
+  GRID_TRIGGER();
 
   // Lane l holds columns [8l, 8l + 8) of each group of 256.
   float score[VPT];
@@ -337,11 +343,31 @@ def merge_tiles(ours: list[tuple[int, int, dict]], table: list) -> list:
     ]
 
 
-def _install_tiles(experts: "HummingIndexedExperts") -> None:
+def launch_early(table: list) -> list:
+    """The tuning table with PDL on for the row counts this module handles.
+
+    Humming's SM90 heuristics leave PDL off. With it an indexed GEMM waits for
+    the kernel before it, then reads routes and activations, so results are the
+    same; only its launch overlaps.
+    """
+    split = merge_tiles([], [*table, (0, MAX_ROWS * TOP_K, None)])
+    return [
+        [lo, hi, plan | {"use_pdl": True} if hi <= MAX_ROWS * TOP_K else plan]
+        for lo, hi, plan in split
+    ]
+
+
+def _install_tuning(experts: "HummingIndexedExperts", on: list[str]) -> None:
     for name, tiles in EXPERT_TILES.items():
-        merged = merge_tiles(tiles, getattr(experts, f"{name}_tuning_config"))
-        setattr(experts, f"{name}_tuning_config", merged)
-        setattr(experts, f"{name}_tuning_config_str", json.dumps(merged))
+        table = getattr(experts, f"{name}_tuning_config")
+        if "QWEN4EXP_EXPERT_TILES" in on:
+            table = merge_tiles(tiles, table)
+        if "QWEN4EXP_EXPERT_EARLY" in on:
+            table = launch_early(table)
+        setattr(experts, f"{name}_tuning_config", table)
+        setattr(experts, f"{name}_tuning_config_str", json.dumps(table))
+    if "QWEN4EXP_EXPERT_EARLY" in on:
+        experts.activation_early_max_rows = MAX_ROWS * TOP_K
 
 
 def enable_hopper_moe(runner: "MoERunner") -> "HummingIndexedExperts | None":
@@ -371,8 +397,7 @@ def enable_hopper_moe(runner: "MoERunner") -> "HummingIndexedExperts | None":
         or config.is_lora_enabled
     ):
         return None
-    if "QWEN4EXP_EXPERT_TILES" in on:
-        _install_tiles(experts)
+    _install_tuning(experts, on)
     router = runner.router
     if (
         "QWEN4EXP_FUSED_ROUTE" in on

@@ -209,6 +209,24 @@ def test_draft_cache_config_preserves_resolved_layout_and_init_false_fields(
 
 
 @pytest.mark.parametrize(
+    ("draft_dtype", "expected_dtype"),
+    [(None, "auto"), ("bfloat16", "bfloat16"), ("nvfp4", "nvfp4")],
+)
+def test_draft_dtype_overrides_the_target_recipe_for_sliding_windows(
+    draft_dtype, expected_dtype
+):
+    """A recipe gives the target's sliding-window layers a dtype of their own;
+    a drafter with its own dtype, whose layers may all be sliding-window, must
+    not take it."""
+    cfg = _make_config("nvfp4_swa_fp8", draft_dtype=draft_dtype)
+
+    draft_cache = _draft_cache_config(cfg)
+    assert draft_cache.cache_dtype == expected_dtype
+    assert draft_cache.sliding_window_cache_dtype is None
+    assert cfg.cache_config.sliding_window_cache_dtype == "fp8"
+
+
+@pytest.mark.parametrize(
     "target_dtype",
     ["auto", "bfloat16", "float16", "fp8", "fp8_e4m3", "fp8_e5m2"],
 )

@@ -27,9 +27,14 @@ def _draft_cache_config(vllm_config: VllmConfig) -> CacheConfig:
     draft_cache_dtype = SpeculativeConfig.resolve_kv_cache_dtype(
         speculative_config, target_cache_dtype
     )
-    if draft_cache_dtype is None or draft_cache_dtype == target_cache_dtype:
+    is_explicit = getattr(speculative_config, "kv_cache_dtype", None) is not None
+    # A target recipe's sliding-window dtype goes with the target's dtype.
+    has_recipe = getattr(cache_config, "sliding_window_cache_dtype", None) is not None
+    if draft_cache_dtype is None or (
+        draft_cache_dtype == target_cache_dtype and not (is_explicit and has_recipe)
+    ):
         return cache_config
-    if getattr(speculative_config, "kv_cache_dtype", None) is None:
+    if not is_explicit:
         logger.info_once(
             "DFlash drafter does not inherit target NVFP4 KV cache (%s); "
             "falling back to kv_cache_dtype=%r.",
@@ -41,6 +46,7 @@ def _draft_cache_config(vllm_config: VllmConfig) -> CacheConfig:
     # user_specified_block_size.
     draft_cache_config = copy.copy(cache_config)
     draft_cache_config.cache_dtype = draft_cache_dtype
+    draft_cache_config.sliding_window_cache_dtype = None
     return draft_cache_config
 
 

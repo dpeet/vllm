@@ -41,6 +41,7 @@ from ..common.hyperconnection import (
     HyperConnectionConfig,
 )
 from .hopper_moe import switch
+from .ops import hc_boundary
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
     SM100_DOWN_MIN_M,
@@ -65,6 +66,10 @@ from .ops.hc import (
 SM90_UP_FUSED_MAX_M = int(os.environ.get("QWEN4EXP_HC_UP_FUSED_MAX_ROWS", "16"))
 if not 1 <= SM90_UP_FUSED_MAX_M <= 32:
     raise ValueError("QWEN4EXP_HC_UP_FUSED_MAX_ROWS must be between 1 and 32")
+# Most rows that run a boundary in two launches.
+SM90_BOUNDARY_MAX_M = int(os.environ.get("QWEN4EXP_HC_BOUNDARY_MAX_ROWS", "24"))
+if not 1 <= SM90_BOUNDARY_MAX_M <= hc_boundary.MAX_ROWS:
+    raise ValueError("QWEN4EXP_HC_BOUNDARY_MAX_ROWS must be between 1 and 32")
 # Most rows whose combine+norm loads the residual ahead of the PDL wait.
 SM90_PRELOAD_MAX_M = 32
 
@@ -209,6 +214,72 @@ class GatedResidual(nn.Module):
                 torch.accelerator.current_device_index(),
             )
 
+        self._use_boundary = (
+            use_combine
+            and switch("QWEN4EXP_HC_BOUNDARY")
+            and current_platform.is_device_capability(90)
+            and not batch_invariant
+            and hc_boundary.supported(
+                self.hc_norm.weight,
+                self.input_mix_weight_down_block_inject.weight,
+                w_up,
+            )
+        )
+        if self._use_boundary:
+            # A CUDA graph capture may not load modules.
+            for groups in range(1, (SM90_BOUNDARY_MAX_M + 7) // 8 + 1):
+                for moe in (False, True):
+                    hc_boundary.load(
+                        (
+                            torch.accelerator.current_device_index(),
+                            groups,
+                            moe,
+                            self.hidden_size,
+                            self.hc_lowrank,
+                            self.hc_norm.weight.numel() == self.hidden_size,
+                            config.rms_norm_eps,
+                        )
+                    )
+
+    def _boundary(
+        self,
+        hidden_states: torch.Tensor,
+        block: BlockOutput,
+        injection: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """`combine_and_mix` in two launches, or `None` where it does not apply."""
+        if (
+            not self._use_boundary
+            or injection is None
+            or hidden_states.shape[0] > SM90_BOUNDARY_MAX_M
+            or not hidden_states.is_contiguous()
+            or not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+            or not isinstance(
+                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+            )
+        ):
+            return None
+        routes = shared = gate = None
+        if isinstance(block, GatedSharedMoEOutput):
+            if block.routes is None or not block.shared.is_contiguous():
+                return None
+            shared, gate = block.shared, block.shared_gate
+            block, *routes = block.routes
+        if not block.is_contiguous():
+            return None
+        return hc_boundary.hc_boundary(
+            hidden_states,
+            block,
+            None if routes is None else (routes[0], routes[1]),
+            shared,
+            gate,
+            injection,
+            self.hc_norm.weight,
+            self.input_mix_weight_down_block_inject.weight,
+            self.input_mix_weight_up.weight,
+            self.config.rms_norm_eps,
+        )
+
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -328,6 +399,9 @@ class GatedResidual(nn.Module):
         module's input RMSNorm. A missing injection applies the block output
         to every stream with unit weight.
         """
+        mixed = self._boundary(hidden_states, prev_block_output, prev_injection)
+        if mixed is not None:
+            return mixed
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,

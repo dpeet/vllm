@@ -41,6 +41,7 @@ import torch
 from torch import nn
 
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
 logger = init_logger(__name__)
 
@@ -340,7 +341,7 @@ class PLEDiskTable:
         )
 
 
-class Qwen4ExpPLEDiskEmbedding(nn.Module):
+class Qwen4ExpPLEDiskEmbedding(nn.Module, WeightReloadValidator):
     """Stands in for the device/pinned PLE table; rows come from disk.
 
     It exposes what ``Qwen4ExpNGramEmbedding`` and ``Qwen4ExpPLELayer`` read
@@ -397,11 +398,23 @@ class Qwen4ExpPLEDiskEmbedding(nn.Module):
         self._verified = False
         self.weight = torch.empty((0, self.embedding_dim), dtype=self.table.dtype)
         # NaN until the checkpoint's global scale is loaded (FP8 tables only).
+        # FP32 like the value it is checked against: the default dtype is the
+        # model's here, and BF16 would round the scale.
         self.register_buffer(
-            "weight_scale", torch.full((), float("nan")), persistent=False
+            "weight_scale",
+            torch.full((), float("nan"), dtype=torch.float32),
+            persistent=False,
         )
         self._staging: torch.Tensor | None = None
         logger.info("PLE disk: %s -> %s", prefix, self.table.describe())
+
+    def validate_weight_reload(self) -> None:
+        # The table binds its checkpoint files and scale when the engine loads, so
+        # a reload would serve new weights against the old PLE rows.
+        raise RuntimeError(
+            "PLE disk: in-place weight reload is not supported with a "
+            "disk-backed PLE table; restart the engine with the new checkpoint"
+        )
 
     def load_scale(self, loaded_weight: torch.Tensor) -> None:
         """Take the checkpoint's global FP8 scale (a single value)."""

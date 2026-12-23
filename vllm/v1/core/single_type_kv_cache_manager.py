@@ -2531,6 +2531,7 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
+        decode_start: int | None = None,
     ) -> int:
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
@@ -2554,6 +2555,25 @@ class MambaManager(SingleTypeKVCacheManager):
             # We can ignore lookahead tokens because current draft models don't have
             # mamba layers.
             num_tokens = num_tokens_main_model
+            if decode_start is not None:
+                # The prefill's last state, the next one if the step crosses into
+                # a new block, the speculative blocks, and the retained prompt
+                # checkpoint: one the prefill exports, or else the hit.
+                crosses = cdiv(num_tokens, self.block_size) > cdiv(
+                    decode_start, self.block_size
+                )
+                exports = self._select_prefill_checkpoint(
+                    total_computed_tokens,
+                    decode_start,
+                    prefill_end,
+                    num_prompt_tokens,
+                    retention_interval,
+                )
+                retains = exports > 0 or (
+                    len(new_computed_blocks) > 0
+                    and new_computed_blocks[-1].ref_cnt == 0
+                )
+                return 1 + crosses + self.num_speculative_blocks + retains
 
             # NOTE(tdouble): this is an over-estimate of how many blocks we need because
             # num_tokens can include draft tokens that will later be rejected.

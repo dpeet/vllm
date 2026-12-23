@@ -1402,6 +1402,68 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
         assert output.num_scheduled_tokens[req.request_id] > 0
 
 
+@pytest.mark.parametrize("num_blocks", range(16, 21))
+def test_parked_mamba_loads_do_not_wait_for_each_other(num_blocks):
+    """Two hybrid loads that were admitted together with speculative decoding
+    are both promoted and finish, whatever room the pool has beside them."""
+    vllm_config = create_vllm_config(
+        block_size=16, max_model_len=128, disable_hybrid_kv_cache_manager=False
+    )
+    set_mtp_config(vllm_config)
+    vllm_config.speculative_config.num_speculative_tokens = 3
+    kv_cache_config = make_kv_cache_config(
+        16, mamba_enabled=True, num_blocks=num_blocks, enable_prefix_caching=True
+    )
+    groups = kv_cache_config.kv_cache_groups
+    groups[-1] = replace(
+        _replace_group_specs(groups[-1], block_size=16),
+        manager_config=groups[-1].manager_config.replace_params(
+            num_speculative_blocks=3
+        ),
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        num_blocks=num_blocks,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=16,
+    )
+    reqs = [
+        create_request(
+            request_id=i,
+            block_size=16,
+            num_tokens=32,
+            do_remote_prefill=True,
+            max_tokens=1,
+        )
+        for i in (1, 2)
+    ]
+    for req in reqs:
+        scheduler.add_request(req)
+
+    received: set[str] = set()
+    with patch.object(
+        scheduler.connector,
+        "get_num_new_matched_tokens",
+        side_effect=lambda req, *_: (req.num_tokens, True),
+    ):
+        for _ in range(8):
+            output = scheduler.schedule()
+            parked = {
+                req.request_id
+                for req in reqs
+                if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            }
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    list(scheduler.running), finished_recving=parked - received
+                ),
+            )
+            received |= parked
+
+    assert all(req.is_finished() for req in reqs)
+
+
 def test_deferred_lookup_does_not_block_parked_load():
     """A request with a deferred connector lookup must not strand an async
     load queued behind it.

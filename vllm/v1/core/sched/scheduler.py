@@ -408,9 +408,13 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
-        # Slots the first decode step adds past a request's full sequence.
+        # Slots the first decode step adds past a request's full sequence, and
+        # those of them that the main model computes.
+        self._decode_step_main_tokens = (
+            1 + self.num_spec_tokens if self.num_spec_tokens else 0
+        )
         self._decode_step_tokens = (
-            1 + self.num_spec_tokens + self.num_lookahead_tokens
+            self._decode_step_main_tokens + self.num_lookahead_tokens
             if self.num_spec_tokens
             else 0
         )
@@ -1707,6 +1711,7 @@ class Scheduler(SchedulerInterface):
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
                     num_decode_step_tokens=self._decode_step_tokens,
+                    num_decode_step_main_tokens=self._decode_step_main_tokens,
                 )
 
                 if new_blocks is None:

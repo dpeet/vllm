@@ -537,6 +537,7 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        num_decode_step_main_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -572,6 +573,8 @@ class KVCacheManager:
                 written by an async load and must not be zeroed concurrently.
             num_decode_step_tokens: Slots the first decode step adds past the
                 full sequence (1 + spec + lookahead tokens with spec decoding).
+            num_decode_step_main_tokens: Those of them that the main model
+                computes, i.e. without the drafter's lookahead.
 
         Blocks layout:
         ```
@@ -687,13 +690,20 @@ class KVCacheManager:
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
         full_sequence_shortfall = 0
-        # A local prefill that finishes this step needs only the exact check
-        # below. External hits may also need an import reservation.
+        # A local prefill that finishes this step has its own exact check below,
+        # so only its first decode step is left to check here. External hits may
+        # also need an import reservation.
         finishes_local_prefill = (
             num_tokens_main_model >= request.num_tokens
             and num_external_computed_tokens == 0
         )
-        if full_sequence_must_fit and not finishes_local_prefill:
+        # A promoted async load, which has computed tokens, must not need more
+        # than was reserved for it, or two parked loads could wait for each
+        # other's blocks.
+        counts_decode_state = finishes_local_prefill and not request.num_computed_tokens
+        if full_sequence_must_fit and (
+            num_decode_step_tokens > 0 or not finishes_local_prefill
+        ):
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
@@ -705,10 +715,18 @@ class KVCacheManager:
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=total_computed_tokens,
                 num_local_computed_tokens=num_local_computed_tokens,
-                num_tokens_main_model=full_num_tokens,
+                num_tokens_main_model=(
+                    min(
+                        full_num_tokens + num_decode_step_main_tokens,
+                        self.max_model_len,
+                    )
+                    if counts_decode_state
+                    else full_num_tokens
+                ),
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
+                decode_start=full_num_tokens if counts_decode_state else None,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = required_blocks - (
@@ -720,14 +738,6 @@ class KVCacheManager:
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
-
-        num_tokens_to_fit = num_tokens_need_slot
-        if full_sequence_must_fit and finishes_local_prefill:
-            # The first decode step must fit too.
-            num_tokens_to_fit = min(
-                max(num_tokens_to_fit, request.num_tokens + num_decode_step_tokens),
-                self.max_model_len,
-            )
 
         # Free the blocks that are skipped during the attention computation
         # (e.g., tokens outside the sliding window).
@@ -746,7 +756,7 @@ class KVCacheManager:
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=num_tokens_to_fit,
+            num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
             num_encoder_tokens=num_encoder_tokens,
             total_computed_tokens=num_local_computed_tokens

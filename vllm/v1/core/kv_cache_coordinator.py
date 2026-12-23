@@ -194,6 +194,7 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         reachable_boundaries: Sequence[int] = (),
+        decode_start: int | None = None,
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -221,6 +222,9 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
             reachable_boundaries: Token positions a sparse sliding-window
                 manager's cached prefix can be hit at.
+            decode_start: With `apply_admission_cap`, count for Mamba only what
+                the request holds in the decode step that starts at this
+                position, because its prefill is checked separately.
 
         Returns:
             The number of blocks to allocate.
@@ -252,6 +256,7 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
+                    decode_start=decode_start,
                 )
             else:
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(

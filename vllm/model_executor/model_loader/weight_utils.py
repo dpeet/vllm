@@ -1117,6 +1117,7 @@ def safetensors_weights_iterator(
     safetensors_prefetch_block_size: int = DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
     shuffle_safetensors_files: bool = False,
     is_unused_weight: Callable[[str], bool] | None = None,
+    clone_lazy_tensors: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
@@ -1126,6 +1127,8 @@ def safetensors_weights_iterator(
 
     When *is_unused_weight* is provided, names it accepts are skipped before
     get_tensor in the lazy and torchao strategies (eager reads whole files).
+
+    *clone_lazy_tensors* copies each tensor of the lazy strategy out of its mmap.
     """
 
     def skip(name: str) -> bool:
@@ -1255,13 +1258,13 @@ def safetensors_weights_iterator(
                     if skip(name):
                         continue
                     param = f.get_tensor(name)
-                    if is_unused_weight is not None:
-                        # A filtered load reads a few GiB of a large checkpoint
-                        # (the Qwen4Exp MTP draft: 2.51 GiB), and on GB10 an H2D
-                        # copy straight from an mmap view faults page by page
-                        # inside the driver copy (~150 MB/s, 34 s for the draft).
-                        # Cloning first faults the pages on the CPU (~2.2 GiB/s,
-                        # vllm-project/vllm#58726), one transient tensor at a time.
+                    if clone_lazy_tensors:
+                        # The Qwen4Exp MTP draft reads 2.51 GiB of a large
+                        # checkpoint this way, and on GB10 an H2D copy straight
+                        # from an mmap view faults page by page inside the driver
+                        # copy (~150 MB/s). Cloning first faults the pages on the
+                        # CPU (~2.2 GiB/s, vllm-project/vllm#58726), one
+                        # transient tensor at a time.
                         param = param.clone()
                     yield name, param
 

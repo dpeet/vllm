@@ -119,7 +119,8 @@ class DefaultModelLoader(BaseModelLoader):
         load_filtered_weights_lazily: bool = False
         """If True and is_unused_weight is set, a whole-file load format
         (fastsafetensors, instanttensor) is swapped for the lazy safetensors
-        iterator for this source only; see resolve_filtered_load_format."""
+        iterator for this source only, and that iterator clones each tensor out
+        of its mmap; see resolve_filtered_load_format."""
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -456,6 +457,7 @@ class DefaultModelLoader(BaseModelLoader):
                             self.load_config.shuffle_safetensors_files
                         ),
                         is_unused_weight=source.is_unused_weight,
+                        clone_lazy_tensors=source.load_filtered_weights_lazily,
                     )
         else:
             if extra_config.get("enable_multithread_load"):

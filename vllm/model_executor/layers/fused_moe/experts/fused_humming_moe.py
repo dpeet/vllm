@@ -840,6 +840,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
 
 
 class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
+    # Up to this many tokens, leave the weighted sum over the routes to the
+    # caller, which takes the unreduced rows with `take_deferred_routes`.
+    defer_reduce_max_rows = 0
+    _deferred_routes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def take_deferred_routes(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """`(rows [M, top_k, H], weights, ids)` of the last launch if it deferred
+        its sum, else `None`. The rows live in the MoE workspace, so they must be
+        read before the next layer's experts launch."""
+        deferred, self._deferred_routes = self._deferred_routes, None
+        return deferred
+
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
 
@@ -1096,6 +1110,14 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
                 ),
                 output,
             )
+            return
+
+        if (
+            num_tokens <= self.defer_reduce_max_rows
+            and expert_map is None
+            and valid_tokens is None
+        ):
+            self._deferred_routes = (down_output, topk_weights, topk_ids)
             return
 
         moe_fused_mul_sum(

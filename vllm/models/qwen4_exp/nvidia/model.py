@@ -15,6 +15,9 @@ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
+    HummingIndexedExperts,
+)
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -94,6 +97,7 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
+from .hopper_moe import enable_hopper_moe
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -263,6 +267,12 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+        self._humming_experts: HummingIndexedExperts | None = None
+
+    def process_weights_after_loading(self) -> None:
+        # Only the deferred shared add has a consumer for an unreduced sum.
+        if self.defer_shared_add:
+            self._humming_experts = enable_hopper_moe(self.experts)
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         # TP1 only: at larger TP the MoE runner all-reduces the routed and
@@ -315,7 +325,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states)
         if stream is not None:
             output_ready.wait(main)
-        return GatedSharedMoEOutput(routed, shared, shared_gate)
+        experts = self._humming_experts
+        routes = experts.take_deferred_routes() if experts is not None else None
+        return GatedSharedMoEOutput(routed, shared, shared_gate, routes)
 
 
 def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:

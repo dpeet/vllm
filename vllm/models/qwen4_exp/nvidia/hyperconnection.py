@@ -225,6 +225,8 @@ class GatedResidual(nn.Module):
                 w_up,
             )
         )
+        # Reordered copies of both projections, made by the first boundary.
+        self._packed: tuple[torch.Tensor, torch.Tensor] | None = None
         if self._use_boundary:
             # A CUDA graph capture may not load modules.
             for groups in range(1, (SM90_BOUNDARY_MAX_M + 7) // 8 + 1):
@@ -267,6 +269,11 @@ class GatedResidual(nn.Module):
             block, *routes = block.routes
         if not block.is_contiguous():
             return None
+        if self._packed is None:
+            self._packed = (
+                hc_boundary.pack_down(self.input_mix_weight_down_block_inject.weight),
+                hc_boundary.pack_up(self.input_mix_weight_up.weight),
+            )
         return hc_boundary.hc_boundary(
             hidden_states,
             block,
@@ -275,8 +282,7 @@ class GatedResidual(nn.Module):
             gate,
             injection,
             self.hc_norm.weight,
-            self.input_mix_weight_down_block_inject.weight,
-            self.input_mix_weight_up.weight,
+            *self._packed,
             self.config.rms_norm_eps,
         )
 

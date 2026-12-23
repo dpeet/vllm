@@ -30,6 +30,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from .int8_projection import make_int8_copy
+
 logger = init_logger(__name__)
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
@@ -1203,8 +1205,15 @@ class _Qwen4ExpLowLatencyApply:
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is None and not envs.VLLM_BATCH_INVARIANT:
+            int8_copy = getattr(layer, "_int8_copy", None)
+            if int8_copy is not None and int8_copy.takes(x):
+                return int8_copy(x)
             return torch.ops.vllm.qwen4_exp_low_latency_gemm(x, layer.weight)
         return super().apply(layer, x, bias)  # type: ignore[misc]
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        super().process_weights_after_loading(layer)  # ty: ignore[missing-attribute]
+        layer._int8_copy = make_int8_copy(layer.weight)
 
 
 class Qwen4ExpLowLatencyLinearMethod(_Qwen4ExpLowLatencyApply, UnquantizedLinearMethod):

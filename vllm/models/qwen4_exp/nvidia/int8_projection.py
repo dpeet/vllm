@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""INT8 copies of BF16 projections for small decode batches. Off by default.
+
+A decode step reads each projection's whole weight for a handful of rows, so
+its time is the weight's size over memory bandwidth, and an INT8 copy halves
+it. This is quantization, not rounding: outputs move by about 1%. Larger
+batches keep the BF16 weight, which stays loaded.
+"""
+
+import json
+import os
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Projection name -> (outputs, inputs) of its weight.
+SHAPES = {
+    "gdn_in": (16384, 2560),
+    "attn_in": (13952, 2560),
+    "out": (2560, 6144),
+    "head": (248320, 2560),
+}
+MAX_ROWS = 32
+GROUP_SIZE = 128
+# BF16's own output error is about 0.0017 and INT8's about 0.01 on the
+# checkpoint's weights, so more than this means a wrongly packed weight.
+MAX_ERROR = 0.03
+_PLAN = {
+    "mma_type": "mma",
+    "use_stream_k": False,
+    "use_f16_accum": False,
+    "num_stages": 3,
+    "num_ctas_per_sm": 4,
+}
+# Fastest of 108 to 200 layouts per shape at 4 to 7 and 20 to 24 rows (H100).
+SMALL_PLAN = _PLAN | {"block_shape": [8, 64, 128], "warp_shape": [8, 32, 64]}
+LARGE_PLAN = _PLAN | {"block_shape": [32, 64, 128], "warp_shape": [16, 64, 64]}
+
+
+def enabled_shapes() -> set[tuple[int, int]]:
+    names = [n for n in os.environ.get("QWEN4EXP_INT8_PROJ", "").split(",") if n]
+    if unknown := set(names) - set(SHAPES):
+        raise ValueError(f"QWEN4EXP_INT8_PROJ: unknown {sorted(unknown)}")
+    return {SHAPES[n] for n in names}
+
+
+def pack_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric 8-bit codes, four to an int32 with an offset of 128, and one
+    scale per `GROUP_SIZE` weights of a row."""
+    groups = weight.float().unflatten(1, (-1, GROUP_SIZE))
+    scale = (groups.abs().amax(-1) / 127).clamp_min(1e-12).to(torch.bfloat16)
+    codes = (groups / scale.float()[..., None]).round().clamp(-127, 127)
+    codes = codes.flatten(1).to(torch.int32) + 128
+    packed = (
+        codes[:, 0::4]
+        | codes[:, 1::4] << 8
+        | codes[:, 2::4] << 16
+        | codes[:, 3::4] << 24
+    )
+    return packed.to(torch.int32), scale
+
+
+class Int8Projection:
+    def __init__(self, weight: torch.Tensor) -> None:
+        from humming.kernel.humming import HummingKernel
+
+        from vllm.utils.humming import (
+            BaseWeightSchema,
+            HummingInputSchema,
+            create_humming_locks,
+            prepare_and_transform_humming_tensors,
+        )
+
+        self.shape_n, self.shape_k = weight.shape
+        packed, scale = pack_int8(weight)
+        schema, tensors = BaseWeightSchema.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "pack-quantized",
+                "type": "int",
+                "num_bits": 8,
+                "strategy": "group",
+                "group_size": GROUP_SIZE,
+                "symmetric": True,
+            }
+        ).convert_humming(
+            {"weight_packed": packed, "weight_scale": scale},
+            [self.shape_n],
+            [self.shape_k],
+            torch.bfloat16,
+            device=weight.device,
+        )
+        self.config, tensors = prepare_and_transform_humming_tensors(
+            tensors,
+            shape_n=self.shape_n,
+            shape_k=self.shape_k,
+            weight_schema=schema,
+            input_schema=HummingInputSchema(),
+            has_bias=False,
+            torch_dtype=torch.bfloat16,
+            device=weight.device,
+        )
+        self.weight = tensors["weight"]
+        self.weight_scale = tensors["weight_scale"]
+        self.locks = create_humming_locks(weight.device)
+        self.compute = json.dumps(
+            {
+                "use_batch_invariant": False,
+                "use_f16_accum": False,
+                "gemm_type": "dense",
+            }
+        )
+        for plan in (SMALL_PLAN, LARGE_PLAN):
+            HummingKernel.prepare_kernels(
+                self.config.to_str(), self.compute, json.dumps(plan), weight.device
+            )
+        self._check(weight)
+
+    def takes(self, x: torch.Tensor) -> bool:
+        return (
+            x.dim() == 2
+            and 0 < x.shape[0] <= MAX_ROWS
+            and x.shape[1] == self.shape_k
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        )
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from vllm.utils.humming import humming_forward
+
+        out = torch.empty(
+            (x.shape[0], self.shape_n), dtype=torch.bfloat16, device=x.device
+        )
+        humming_forward(
+            self.config,
+            inputs=x,
+            weight=self.weight,
+            weight_scale=self.weight_scale,
+            outputs=out,
+            locks=self.locks,
+            compute_config=self.compute,
+            tuning_config=json.dumps(SMALL_PLAN if x.shape[0] <= 8 else LARGE_PLAN),
+            use_pdl=False,
+        )
+        return out
+
+    def _check(self, weight: torch.Tensor) -> None:
+        for rows in (5, 28):
+            gen = torch.Generator(weight.device).manual_seed(rows)
+            x = torch.randn(rows, self.shape_k, device=weight.device, generator=gen)
+            x = x.to(torch.bfloat16)
+            want = torch.nn.functional.linear(x, weight).float()
+            error = ((self(x).float() - want).norm() / want.norm()).item()
+            if not error < MAX_ERROR:
+                raise RuntimeError(
+                    f"INT8 copy of a {tuple(weight.shape)} projection is off by "
+                    f"{error:.3f} at {rows} rows"
+                )
+
+
+def make_int8_copy(weight: torch.Tensor) -> Int8Projection | None:
+    if (
+        tuple(weight.shape) not in enabled_shapes()
+        or weight.dtype != torch.bfloat16
+        or not weight.is_cuda
+    ):
+        return None
+    logger.info_once(
+        "INT8 decode copies of BF16 projections: %s",
+        os.environ["QWEN4EXP_INT8_PROJ"],
+    )
+    return Int8Projection(weight)
+
+
+__all__ = ["Int8Projection", "make_int8_copy", "pack_int8"]

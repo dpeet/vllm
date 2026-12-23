@@ -87,6 +87,7 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.torch_utils import aux_stream, current_stream
@@ -97,13 +98,14 @@ from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
 )
-from .hopper_moe import enable_hopper_moe
+from .hopper_moe import enable_hopper_moe, switch
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
     GatedSharedMoEOutput,
     HyperConnectionConfig,
 )
+from .l2_prefetch import L2_PLANS, LayerPrefetch
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
@@ -671,6 +673,14 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         else:
             self._mtp_hidden_buffer = None
 
+        self._l2_prefetch: LayerPrefetch | None = None
+        self._use_l2_prefetch = (
+            switch("QWEN4EXP_L2_PREFETCH")
+            and bool(L2_PLANS)
+            and current_platform.is_device_capability(90)
+            and get_pp_group().world_size == 1
+        )
+
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
         if all(buffer is None or not buffer.is_meta for buffer in buffers):
@@ -752,6 +762,16 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        if (
+            self._l2_prefetch is None
+            and self._use_l2_prefetch
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Here and not after loading, because the weights must have their
+            # final addresses and the tables cannot be made during a capture.
+            self._l2_prefetch = LayerPrefetch(
+                self.layers[self.start_layer : self.end_layer]
+            )
         if self.start_layer < self.end_layer:
             self._start_layer_ple_prefetch(
                 self.layers[self.start_layer],
@@ -819,6 +839,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                     block_output = None
                     injection = None
                 aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
+
+        if self._l2_prefetch is not None:
+            self._l2_prefetch.join()
 
         if not get_pp_group().is_last_rank:
             # PP transports one tensor, not the delayed HC tuple. Materialize

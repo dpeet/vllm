@@ -22,6 +22,8 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+from collections.abc import Callable
+
 import torch
 from torch import nn
 
@@ -95,6 +97,8 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        # Called with the row count once combine+norm is launched (l2_prefetch).
+        self.after_combine: Callable[[int], None] | None = None
         self._combine_preload = (
             switch("QWEN4EXP_COMBINE_PRELOAD")
             and current_platform.is_device_capability(90)
@@ -332,6 +336,8 @@ class GatedResidual(nn.Module):
                 self._combine_preload and hidden_states.shape[0] <= SM90_PRELOAD_MAX_M
             ),
         )
+        if self.after_combine is not None:
+            self.after_combine(xn.shape[0])
 
         lowrank, injection = self._down_and_inject(xn)
         block_input = self._up_gate_mix(lowrank, xn)

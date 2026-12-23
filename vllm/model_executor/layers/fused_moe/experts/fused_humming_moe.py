@@ -4,6 +4,7 @@
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -850,6 +851,8 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
     # caller, which takes the unreduced rows with `take_deferred_routes`.
     defer_reduce_max_rows = 0
     _deferred_routes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    # Called with the token count once the activation is launched.
+    after_activation: Callable[[int], None] | None = None
 
     def take_deferred_routes(
         self,
@@ -1070,6 +1073,8 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
             activation=down_activation,
             scatter_idx=scatter_idx,
         )
+        if self.after_activation is not None:
+            self.after_activation(num_tokens)
 
         down_output = buffers["down_output"].view(num_tokens, top_k, -1)
         self.humming_forward(

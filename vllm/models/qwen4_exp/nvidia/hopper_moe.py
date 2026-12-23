@@ -16,6 +16,8 @@ environment, which falls back to `_DEFAULTS`:
   before it waits for the kernel in front of it (used in `hyperconnection.py`).
 - `QWEN4EXP_GEMM_EARLY`: the skinny BF16 GEMMs let the next kernel launch once
   their inputs are ready (used in `skinny_gemm.py`).
+- `QWEN4EXP_L2_PREFETCH`: weights brought into L2 while HBM is idle, by the plans
+  in `l2_prefetch.py`.
 
 All but the expert tiles are written to be bit-identical to the kernels they replace.
 """
@@ -49,6 +51,7 @@ _DEFAULTS = {
     "QWEN4EXP_EXPERT_TILES": "0",
     "QWEN4EXP_COMBINE_PRELOAD": "1",
     "QWEN4EXP_GEMM_EARLY": "1",
+    "QWEN4EXP_L2_PREFETCH": "0",
 }
 
 # The route kernel is one CTA with a warp per token, and a CTA holds 32 warps.

@@ -23,6 +23,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
+from .draft_vocab_tables import frequent_ids
 from .qwen3_dflash import (
     DFlashQwen3DecoderLayer,
     DFlashQwen3ForCausalLM,
@@ -574,7 +575,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             soft_cap=softcap if softcap > 0 else None,
         )
 
-        # Draft only ids [0, limit), as the Qwen4Exp MTP drafter does. The head's
+        # Draft from fewer ids: the frequent ones where draft_vocab_tables has a table
+        # of that size, else [0, limit) as the Qwen4Exp MTP drafter does. The head's
         # weight read shrinks with it, and the target still verifies every token.
         self._draft_vocab_limit = int(os.environ.get("QWEN4EXP_DRAFT_VOCAB", "0"))
         if not 0 <= self._draft_vocab_limit <= self.config.vocab_size:
@@ -582,14 +584,19 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 "QWEN4EXP_DRAFT_VOCAB must be between 0 and the vocabulary size "
                 f"{self.config.vocab_size}, got {self._draft_vocab_limit}"
             )
+        self._draft_ids = frequent_ids(self._draft_vocab_limit)
+        # Copied from the loaded LM head by the first draft.
+        self._draft_weight: torch.Tensor | None = None
         if self._draft_vocab_limit:
             logger.info(
-                "DFlash2: reduced draft vocabulary active, drafting token ids [0, %d)",
-                self._draft_vocab_limit,
+                "DFlash2: reduced draft vocabulary active, drafting %s",
+                f"token ids [0, {self._draft_vocab_limit})"
+                if self._draft_ids is None
+                else f"{len(self._draft_ids)} frequent token ids",
             )
 
     def _candidate_head(self) -> Any:
-        """The LM head, or its first rows as a head of their own."""
+        """The LM head, or some of its rows as a head of their own."""
         head = self.lm_head
         if not self._draft_vocab_limit:
             return head
@@ -597,8 +604,14 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         plain = (torch.bfloat16, torch.float16, torch.float32)
         if head.tp_size > 1 or head.weight.dtype not in plain:
             raise ValueError("QWEN4EXP_DRAFT_VOCAB needs a plain LM head on one GPU")
+        weight = head.weight[: self._draft_vocab_limit]
+        if self._draft_ids is not None:
+            if self._draft_weight is None:
+                self._draft_ids = self._draft_ids.to(head.weight.device)
+                self._draft_weight = head.weight[self._draft_ids]
+            weight = self._draft_weight
         return SimpleNamespace(
-            weight=head.weight[: self._draft_vocab_limit],
+            weight=weight,
             quant_method=UnquantizedEmbeddingMethod(),
             shard_indices=SimpleNamespace(
                 num_org_vocab_padding=0, org_vocab_start_index=0
@@ -609,6 +622,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.candidate_logits_processor.get_top_k_tokens(
+        ids, scores = self.candidate_logits_processor.get_top_k_tokens(
             self._candidate_head(), hidden_states, self.model.candidate_selector.top_k
         )
+        if self._draft_ids is not None:
+            ids = self._draft_ids[ids]
+        return ids, scores

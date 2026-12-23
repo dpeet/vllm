@@ -37,8 +37,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULTS = {
-    "QWEN4EXP_FUSED_ROUTE": "0",
-    "QWEN4EXP_FUSED_REDUCE": "0",
+    "QWEN4EXP_FUSED_ROUTE": "1",
+    "QWEN4EXP_FUSED_REDUCE": "1",
     "QWEN4EXP_EXPERT_TILES": "0",
 }
 

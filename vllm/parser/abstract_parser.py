@@ -828,10 +828,13 @@ class DelegatingParser(Parser):
         """Finalize generation for cases where generation was incomplete.
         For example, if streaming terminated before reasoning ended
         """
-        fallback_fn = getattr(
-            self._reasoning_parser, "get_streaming_fallback_content", None
-        )
-        if fallback_fn is not None and not state.reasoning_ended:
+        # Once reasoning has ended, a tool parser owns the text, including the end
+        # of an answer it held back as possible framing.
+        owner: ReasoningParser | ToolParser | None = self._reasoning_parser
+        if state.reasoning_ended:
+            owner = None if request.tool_choice == "none" else self._tool_parser
+        fallback_fn = getattr(owner, "get_streaming_fallback_content", None)
+        if fallback_fn is not None:
             promoted = fallback_fn(state.previous_text, request)
             if promoted:
                 if delta_message is None:

@@ -352,6 +352,63 @@ def test_stream_end_returns_held_answer_text(answer):
     assert content + (tail or "") == answer
 
 
+class _CharTokenizer:
+    """One token per character, so a stream can be cut anywhere."""
+
+    def decode(self, token_ids, **kwargs):
+        return "".join(map(chr, token_ids))
+
+    def get_vocab(self):
+        return {}
+
+
+def _parse(raw: str, width: int | None, tool_choice: str | None, **request_args):
+    """Run both parsers as the server does, buffered if `width` is None and else
+    in deltas of `width` characters. No tool parser runs without `tool_choice`."""
+    from vllm.parser import ParserManager
+
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer" if tool_choice else None,
+        reasoning_parser_name="muse_glimmer",
+        enable_auto_tools=tool_choice is not None,
+    )
+    assert parser_cls is not None
+    if tool_choice:
+        tool = {"type": "function", "function": {"name": "read"}}
+        request_args |= {"tools": [tool], "tool_choice": tool_choice}
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], **request_args
+    )
+    parser = parser_cls(_CharTokenizer(), request.tools)
+    if width is None:
+        reasoning, content, calls = parser.parse(
+            raw, request, enable_auto_tools=tool_choice is not None
+        )
+        return reasoning or "", content or "", [call.name for call in calls or []]
+    reasoning, content, names = "", "", []
+    for start in range(0, len(raw), width):
+        text = raw[start : start + width]
+        delta = parser.parse_delta(
+            text,
+            [ord(char) for char in text],
+            request,
+            prompt_token_ids=[] if start == 0 else None,
+            finished=start + width >= len(raw),
+        )
+        if delta is not None:
+            reasoning += delta.reasoning or ""
+            content += delta.content or ""
+            names += [call.function.name for call in delta.tool_calls]
+    return reasoning, content, names
+
+
+@pytest.mark.parametrize("width", [1, 7, 10_000])
+@pytest.mark.parametrize("answer", ["Send to", "Set to=", "if x <", "Done."])
+def test_stream_end_returns_held_answer_text_after_a_call(answer, width):
+    raw = f"{_call('read')}<|eom|><|start|>assistant to=user<|message|>{answer}"
+    assert _parse(raw, width, "auto") == ("", answer, ["read"])
+
+
 def test_truncated_cot_no_toolcall_nonstreaming():
     out = MuseGlimmerToolParser.extract_tool_calls(T, RAW_TRUNCATED, _fake_req())
     assert not out.tools_called and out.tool_calls == []

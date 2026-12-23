@@ -554,3 +554,13 @@ class MuseToolParser(ToolParser):
         except Exception:
             logger.exception("Error extracting Muse ATEM streaming tool calls.")
             return None
+
+    def get_streaming_fallback_content(
+        self,
+        previous_text: str,
+        request: ChatCompletionRequest | ResponsesRequest,
+    ) -> str | None:
+        """The end of the answer that `_safe_open_body` held back: the stream is
+        over, so it was not framing."""
+        content = self._visible_channels(previous_text)[0]
+        return content[self._streamed_content_len :] or None

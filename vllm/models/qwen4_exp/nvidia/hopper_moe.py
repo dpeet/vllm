@@ -71,6 +71,7 @@ ROUTE_SRC = r"""
 #define VPT (NUM_EXPERTS / LANES)
 #define PER_LOAD 8
 #define MAX_ROUTES (MAX_ROWS * TOP_K)
+#define GROUPS (NUM_EXPERTS / LANES)
 #ifndef GRID_WAIT
 #define GRID_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
 #define GRID_TRIGGER() asm volatile("griddepcontrol.launch_dependents;")
@@ -84,8 +85,9 @@ extern "C" __global__ void qwen4_exp_route(
     const unsigned short* __restrict__ logits, const bool* __restrict__ is_padding,
     float* __restrict__ weights, int* __restrict__ ids, int* __restrict__ sorted_ids,
     int* __restrict__ block_experts, int* __restrict__ num_padded, int num_rows) {
-  __shared__ int route[MAX_ROUTES];
-  __shared__ int slots[MAX_ROUTES];
+  __shared__ unsigned chosen_by[NUM_EXPERTS];  // one bit per row
+  __shared__ int first_block[NUM_EXPERTS];     // within the expert's group of 32
+  __shared__ int group_blocks[GROUPS];
   __shared__ int blocks_smem[MAX_ROUTES];
   __shared__ int sorted_smem[MAX_ROUTES * BLOCK];
   const int tid = threadIdx.x;
@@ -94,6 +96,11 @@ extern "C" __global__ void qwen4_exp_route(
   const int row = tid / LANES;
   const int routes = num_rows * TOP_K;
   const unsigned full = 0xffffffffu;
+
+  for (int i = tid; i < NUM_EXPERTS; i += threads) chosen_by[i] = 0;
+  for (int i = tid; i < routes * BLOCK; i += threads) sorted_smem[i] = routes;
+  if (tid < routes) blocks_smem[tid] = -1;
+  __syncthreads();
 
   GRID_WAIT();
   // Lets an expert GEMM with PDL set up; it reads the routes after its own wait.
@@ -173,53 +180,53 @@ extern "C" __global__ void qwen4_exp_route(
       scan();
     }
   }
-  if (lane < TOP_K) {
+  // One thread per route. A row picks an expert at most once, so an expert's
+  // tokens in ascending order are its rows in ascending order.
+  const bool owner = lane < TOP_K;
+  const int expert = is_padding != nullptr && is_padding[row] ? -1 : my_expert;
+  if (owner) {
     const float scale = 1.f / (selected_sum > 0.f ? selected_sum : 1.f);
-    const int id = is_padding != nullptr && is_padding[row] ? -1 : my_expert;
     weights[row * TOP_K + lane] = my_score * scale;
-    ids[row * TOP_K + lane] = id;
-    route[row * TOP_K + lane] = id;
+    ids[row * TOP_K + lane] = expert;
+    if (expert >= 0) atomicOr(&chosen_by[expert], 1u << row);
   }
   __syncthreads();
 
-  // One thread per route: how many routes share its expert, and its rank there.
-  const bool owner = tid < routes;
-  const int expert = owner ? route[tid] : -1;
-  int count = 0, rank = 0;
-  if (expert >= 0) {
-    for (int j = 0; j < routes; ++j) {
-      const int same = route[j] == expert;
-      count += same;
-      rank += same & (j < tid);
+  // Each group of 32 experts: blocks before each expert, and the group's total.
+  for (int group = row; group < GROUPS; group += num_rows) {
+    const int e = group * LANES + lane;
+    const int blocks = (__popc(chosen_by[e]) + BLOCK - 1) / BLOCK;
+    int through = blocks;
+#pragma unroll
+    for (int dist = 1; dist < LANES; dist *= 2) {
+      const int before = __shfl_up_sync(full, through, dist);
+      if (lane >= dist) through += before;
     }
+    first_block[e] = through - blocks;
+    if (lane == LANES - 1) group_blocks[group] = through;
   }
-  const int padded = (count + BLOCK - 1) / BLOCK * BLOCK;
-  if (owner) {
-    slots[tid] = expert >= 0 && rank == 0 ? padded : 0;
-    blocks_smem[tid] = -1;
-  }
-  for (int i = tid; i < routes * BLOCK; i += threads) sorted_smem[i] = routes;
   __syncthreads();
 
   if (owner) {
-    int first = 0, total = 0;
-    for (int j = 0; j < routes; ++j) {
-      const int n = slots[j];
+    int total = 0, first = 0;
+#pragma unroll
+    for (int group = 0; group < GROUPS; ++group) {
+      const int n = group_blocks[group];
       total += n;
-      first += route[j] < expert ? n : 0;
+      first += group < expert / LANES ? n : 0;
     }
     if (expert >= 0) {
-      sorted_smem[first + rank] = tid;
-      if (rank == 0) {
-        const int block = first / BLOCK;
-        for (int b = 0; b < padded / BLOCK; ++b) blocks_smem[block + b] = expert;
-      }
+      const unsigned rows = chosen_by[expert];
+      const int rank = __popc(rows & ((1u << row) - 1u));
+      first += first_block[expert];
+      sorted_smem[first * BLOCK + rank] = row * TOP_K + lane;
+      if (rank % BLOCK == 0) blocks_smem[first + rank / BLOCK] = expert;
     }
-    if (tid == 0) *num_padded = total;
+    if (tid == 0) *num_padded = total * BLOCK;
   }
   __syncthreads();
   for (int i = tid; i < routes * BLOCK; i += threads) sorted_ids[i] = sorted_smem[i];
-  if (owner) block_experts[tid] = blocks_smem[tid];
+  if (tid < routes) block_experts[tid] = blocks_smem[tid];
 }
 """
 _ROUTE_NAME = "qwen4_exp_route"

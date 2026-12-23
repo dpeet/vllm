@@ -7023,6 +7023,9 @@ def test_async_load_fences_block_writes(
     if layout == "gdn-mtp":
         config.cache_config.prefix_match_unit = 4
         config.cache_config.prefix_cache_retention_interval = None
+        # The pool fits the producer's first prefill step, after which it
+        # finishes; its full-sequence reservation would not fit.
+        config.scheduler_config.scheduler_reserve_full_isl = False
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
         other_group = make_kv_cache_group(
@@ -7038,7 +7041,7 @@ def test_async_load_fences_block_writes(
         )
         # The producer's prompt and first decode step (with MTP lookahead) fill
         # the pool.
-        prefix_tokens, producer_tokens = 8, 17
+        prefix_tokens, producer_tokens = 8, 21
     else:
         swa_spec = (
             replace(spec, dtype=torch.bfloat16) if layout == "mixed-swa" else spec
@@ -7050,9 +7053,11 @@ def test_async_load_fences_block_writes(
             ),
         )
         prefix_tokens = producer_tokens = 12
-    # A small shared pool makes the consumer reserve a former store source.
+    # A small shared pool makes the consumer reserve a former store source. An
+    # async load is admitted only if its full sequence fits: with MTP and a
+    # retained checkpoint that takes 8 usable blocks.
     cache = KVCacheConfig(
-        num_blocks=8,
+        num_blocks=9 if layout == "gdn-mtp" else 8,
         kv_cache_tensors=[],
         # Mamba layers and mixed-precision caches make planning require zeroing.
         needs_kv_cache_zeroing=layout != "swa",
@@ -7154,6 +7159,8 @@ def test_async_load_fences_block_writes(
         assert metadata.jobs_to_flush == stores_overwritten_by(
             set().union(*consumer_blocks)
         )
+        # The consumer reuses a block with an outstanding store.
+        assert metadata.jobs_to_flush
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -7191,6 +7198,9 @@ def test_async_load_fences_block_writes(
         if store_finishes_during_load
         else stores_overwritten_by(set().union(*new_req.block_ids))
     )
+    if layout == "gdn-mtp":
+        # The consumer reuses a block with an outstanding store.
+        assert metadata.jobs_to_flush
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

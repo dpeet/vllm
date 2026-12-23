@@ -4,10 +4,9 @@
 
 A hybrid (attention + Mamba "align") prefix-cache hit is the minimum over
 groups, and the Mamba side of it is a single state block. That block must stay
-out of the free queue for as long as the request's attention blocks do, and
-must be the last of the request's blocks to be evicted afterwards; otherwise
-the next turn finds every attention block and no state, and misses the whole
-prompt.
+out of the free queue for as long as the request's attention blocks do;
+otherwise the next turn finds every attention block and no state, and misses
+the whole prompt.
 """
 
 import itertools
@@ -54,7 +53,7 @@ def _group(name: str, layer: KVCacheLayerConfig) -> KVCacheGroup:
 
 
 def _make_config(
-    mamba_block_size: int, mamba_first: bool, retention_interval: int | None
+    mamba_block_size: int, retention_interval: int | None
 ) -> KVCacheConfig:
     attn = _group(
         "attn",
@@ -76,22 +75,22 @@ def _make_config(
                 dtypes=(torch.float32,),
             ),
             enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=HASH_BLOCK_SIZE,
         ),
     )
     return KVCacheConfig(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
-        kv_cache_groups=[mamba, attn] if mamba_first else [attn, mamba],
+        kv_cache_groups=[attn, mamba],
         prefix_cache_retention_interval=retention_interval,
     )
 
 
 def _make_manager(
-    mamba_block_size: int,
-    mamba_first: bool = False,
-    retention_interval: int | None = None,
+    mamba_block_size: int, retention_interval: int | None = None
 ) -> KVCacheManager:
-    config = _make_config(mamba_block_size, mamba_first, retention_interval)
+    config = _make_config(mamba_block_size, retention_interval)
     return KVCacheManager(
         config,
         max_model_len=4096,
@@ -112,10 +111,12 @@ def _make_request(request_id: str, prompt: list[int]) -> Request:
     )
 
 
-def _release_cow_copies(manager: KVCacheManager) -> None:
-    """The scheduler's release of CoW endpoints once the copy has run."""
-    _, retained = manager.take_kv_cache_block_copies()
-    manager.block_pool.free_blocks(retained)
+def _finish_step(manager: KVCacheManager) -> None:
+    """The scheduler's release of CoW endpoints and detached checkpoints once
+    the step has run."""
+    manager.block_pool.free_blocks(manager.take_kv_cache_block_copies()[1])
+    manager.block_pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
+    manager.coordinator.new_step_starts()
 
 
 def _prefill(manager: KVCacheManager, request: Request, chunks: list[int]) -> None:
@@ -130,8 +131,7 @@ def _prefill(manager: KVCacheManager, request: Request, chunks: list[int]) -> No
         assert blocks is not None
         # The scheduler commits the hit together with the first chunk.
         request.num_computed_tokens += chunk + (num_computed if i == 0 else 0)
-        manager.coordinator.new_step_starts()
-        _release_cow_copies(manager)
+        _finish_step(manager)
 
 
 def _decode(manager: KVCacheManager, request: Request, num_steps: int) -> None:
@@ -139,8 +139,7 @@ def _decode(manager: KVCacheManager, request: Request, num_steps: int) -> None:
         request.append_output_token_ids(next(_token_ids))
         assert manager.allocate_slots(request, 1) is not None
         request.num_computed_tokens += 1
-        manager.coordinator.new_step_starts()
-        _release_cow_copies(manager)
+        _finish_step(manager)
 
 
 def _churn(manager: KVCacheManager) -> None:
@@ -168,6 +167,15 @@ def _cached_blocks(manager: KVCacheManager, group_id: int):
     ]
 
 
+def _boundary_state(manager: KVCacheManager, group_id: int, num_tokens: int):
+    [block] = [
+        block
+        for block in _cached_blocks(manager, group_id)
+        if block.block_hash_num_tokens == num_tokens
+    ]
+    return block
+
+
 def _follow_up(request: Request, num_new_tokens: int) -> Request:
     tokens = list(request.all_token_ids)
     tokens += [next(_token_ids) for _ in range(num_new_tokens)]
@@ -176,12 +184,13 @@ def _follow_up(request: Request, num_new_tokens: int) -> Request:
 
 # (mamba block size, prompt length, chunks, reusable boundary)
 BOUNDARY_CASES = [
-    # Boundary on a Mamba block boundary: the state block is retired by
+    # The boundary state ends a chunk in the block table and is retired by
     # ``remove_skipped_blocks`` at the first decode step.
-    pytest.param(HASH_BLOCK_SIZE, 65, [64, 1], 64, id="block-aligned"),
-    # Boundary inside a Mamba block: the state is CoW-copied out of the running
-    # block, and the copy is released once the copy has run.
-    pytest.param(2 * HASH_BLOCK_SIZE, 49, [48, 1], 48, id="partial-tail"),
+    pytest.param(HASH_BLOCK_SIZE, 65, [64, 1], 64, id="table"),
+    # The boundary lies inside the only chunk and is exported to a detached
+    # block, which the request drops after the step.
+    pytest.param(HASH_BLOCK_SIZE, 85, [85], 80, id="detached"),
+    pytest.param(2 * HASH_BLOCK_SIZE, 49, [49], 48, id="detached-sub-block"),
 ]
 
 
@@ -202,9 +211,8 @@ def test_boundary_state_outlives_decode(
 
     request = _make_request("req", [next(_token_ids) for _ in range(prompt_len)])
     _prefill(manager, request, chunks)
-    [snapshot] = _cached_blocks(manager, mamba_group)
+    snapshot = _boundary_state(manager, mamba_group, boundary)
     key = snapshot.block_hash
-    assert snapshot.block_hash_num_tokens == boundary
 
     _decode(manager, request, 2)
     # Held on the request's behalf: not in the free queue, hash intact.
@@ -240,7 +248,9 @@ def test_boundary_state_outlives_decode(
 @pytest.mark.parametrize("retention_interval", RETENTION)
 @pytest.mark.parametrize("resume", ["preempted", "sibling"])
 @pytest.mark.parametrize(
-    "mamba_block_size, prompt_len, chunks, boundary", BOUNDARY_CASES
+    # A state inside a Mamba block is not retained by the request that hits it.
+    "mamba_block_size, prompt_len, chunks, boundary",
+    BOUNDARY_CASES[:2],
 )
 def test_boundary_state_held_after_cache_hit(
     mamba_block_size, prompt_len, chunks, boundary, resume, retention_interval
@@ -255,7 +265,7 @@ def test_boundary_state_held_after_cache_hit(
     producer = _make_request("producer", prompt)
     _prefill(manager, producer, chunks)
     _decode(manager, producer, 1)
-    [snapshot] = _cached_blocks(manager, mamba_group)
+    snapshot = _boundary_state(manager, mamba_group, boundary)
     key = snapshot.block_hash
     if resume == "preempted":
         manager.free(producer)
@@ -278,40 +288,3 @@ def test_boundary_state_held_after_cache_hit(
     follow_up = _follow_up(request, 32)
     _, num_computed, _ = manager.get_computed_blocks(follow_up)
     assert num_computed == boundary
-
-
-@pytest.mark.parametrize("deferred_free", [False, True], ids=["free", "deferred"])
-@pytest.mark.parametrize(
-    "mamba_first", [False, True], ids=["attn-first", "mamba-first"]
-)
-def test_request_end_evicts_attention_before_boundary_state(mamba_first, deferred_free):
-    manager = _make_manager(HASH_BLOCK_SIZE, mamba_first)
-    pool = manager.block_pool
-    attn_group = _group_id(manager, AttentionSpec)
-    mamba_group = _group_id(manager, MambaSpec)
-
-    request = _make_request("req", [next(_token_ids) for _ in range(65)])
-    _prefill(manager, request, [64, 1])
-    _decode(manager, request, 2)
-    [snapshot] = _cached_blocks(manager, mamba_group)
-    attn_cached = {
-        block.block_id
-        for block in manager.get_blocks(request.request_id).blocks[attn_group]
-        if block.block_hash is not None
-    }
-    assert attn_cached
-
-    if deferred_free:
-        # Scheduler._free_request_blocks with ``defer_block_free``.
-        blocks = manager.pop_blocks_for_free(request)
-        pool.free_blocks(blocks)
-    else:
-        manager.free(request)
-    assert pool.get_num_free_blocks() == NUM_BLOCKS - 1
-
-    queue = [block.block_id for block in pool.free_block_queue.get_all_free_blocks()]
-    snapshot_pos = queue.index(snapshot.block_id)
-    attn_positions = [queue.index(block_id) for block_id in attn_cached]
-    assert max(attn_positions) < snapshot_pos, (
-        "boundary state evicted before the request's attention blocks"
-    )

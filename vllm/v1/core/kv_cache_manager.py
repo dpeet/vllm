@@ -685,9 +685,15 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        num_tokens_main_model = total_computed_tokens + num_new_tokens
         full_sequence_shortfall = 0
-        if full_sequence_must_fit:
-            # First check whether the full request sequence fits.
+        # A local prefill that finishes this step needs only the exact check
+        # below. External hits may also need an import reservation.
+        finishes_local_prefill = (
+            num_tokens_main_model >= request.num_tokens
+            and num_external_computed_tokens == 0
+        )
+        if full_sequence_must_fit and not finishes_local_prefill:
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
@@ -711,10 +717,17 @@ class KVCacheManager:
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
 
-        num_tokens_main_model = total_computed_tokens + num_new_tokens
         num_tokens_need_slot = min(
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
+
+        num_tokens_to_fit = num_tokens_need_slot
+        if full_sequence_must_fit and finishes_local_prefill:
+            # The first decode step must fit too.
+            num_tokens_to_fit = min(
+                max(num_tokens_to_fit, request.num_tokens + num_decode_step_tokens),
+                self.max_model_len,
+            )
 
         # Free the blocks that are skipped during the attention computation
         # (e.g., tokens outside the sliding window).
@@ -733,7 +746,7 @@ class KVCacheManager:
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=num_tokens_need_slot,
+            num_tokens=num_tokens_to_fit,
             new_computed_blocks=new_computed_block_list,
             num_encoder_tokens=num_encoder_tokens,
             total_computed_tokens=num_local_computed_tokens

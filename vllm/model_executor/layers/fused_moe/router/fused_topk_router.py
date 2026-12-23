@@ -225,6 +225,15 @@ class FusedTopKRouter(BaseRouter):
         )
         self.renormalize = renormalize
         self.scoring_func = scoring_func
+        # `(logits, indices dtype) -> (weights, ids) | None`: a model's own
+        # routing kernel for the batches it takes.
+        self.small_batch_router: (
+            Callable[
+                [torch.Tensor, torch.dtype | None],
+                tuple[torch.Tensor, torch.Tensor] | None,
+            ]
+            | None
+        ) = None
 
     @property
     def masks_padding(self) -> bool:
@@ -249,6 +258,10 @@ class FusedTopKRouter(BaseRouter):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute routing using standard fused top-k."""
+        if self.small_batch_router is not None:
+            routed = self.small_batch_router(router_logits, indices_type)
+            if routed is not None:
+                return routed
         topk_weights, topk_ids, token_expert_indices = fused_topk(
             hidden_states=hidden_states,
             gating_output=router_logits,

@@ -8,6 +8,7 @@ from typing import TypeAlias
 import torch
 
 import vllm.envs as envs
+from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
@@ -20,6 +21,9 @@ class GatedSharedMoEOutput:
     routed: torch.Tensor  # [M, H]
     shared: torch.Tensor  # [M, H], ungated shared expert
     shared_gate: torch.Tensor  # [M, 1] gate logits
+    # When set, `routed` is not written yet: it is the sum over the second axis
+    # of rows [M, top_k, H] * weights [M, top_k], skipping ids [M, top_k] < 0.
+    routes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 BlockOutput: TypeAlias = torch.Tensor | GatedSharedMoEOutput
@@ -602,6 +606,9 @@ def hc_combine(
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
+    if isinstance(block_output, GatedSharedMoEOutput) and block_output.routes:
+        rows, weights, ids = block_output.routes
+        moe_fused_mul_sum(rows, weights, outputs=block_output.routed, topk_ids=ids)
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
     assert DIM % hc_count == 0
@@ -640,6 +647,8 @@ def hc_combine(
 @triton.jit
 def _hc_combine_norm_kernel(
     block_ptr,
+    route_w_ptr,
+    route_id_ptr,
     res_ptr,
     inj_ptr,
     shared_ptr,
@@ -658,6 +667,7 @@ def _hc_combine_norm_kernel(
     W_SHARED: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    TOP_K: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
@@ -680,11 +690,24 @@ def _hc_combine_norm_kernel(
     res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + stream)
-    block = tl.load(
-        block_ptr + row * stride_block + offs_inner,
-        mask_inner,
-        other=0.0,
-    )
+    if route_w_ptr is not None:
+        # moe_fused_mul_sum's loop, rounded as its stored output is.
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        for k in tl.static_range(TOP_K):
+            if tl.load(route_id_ptr + row * TOP_K + k) >= 0:
+                a = tl.load(
+                    block_ptr + row * stride_block + k * HC_DIM + offs_inner,
+                    mask_inner,
+                    other=0.0,
+                )
+                acc += a.to(tl.float32) * tl.load(route_w_ptr + row * TOP_K + k)
+        block = acc.to(block_ptr.dtype.element_ty)
+    else:
+        block = tl.load(
+            block_ptr + row * stride_block + offs_inner,
+            mask_inner,
+            other=0.0,
+        )
     if shared_ptr is not None:
         shared = tl.load(
             shared_ptr + row * stride_shared + offs_inner, mask_inner, other=0.0
@@ -721,6 +744,9 @@ def hc_combine_norm(
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    routes = (
+        block_output.routes if isinstance(block_output, GatedSharedMoEOutput) else None
+    )
     block_output, shared, shared_gate, stride_shared = _split_block_output(block_output)
     N, DIM = residual.shape
     assert DIM % hc_count == 0
@@ -728,6 +754,16 @@ def hc_combine_norm(
     assert block_output.shape == (N, hc_dim)
     assert residual.stride(1) == 1
     assert block_output.stride(1) == 1
+    route_weights = route_ids = None
+    top_k = 0
+    if routes is not None:
+        block_output, route_weights, route_ids = routes
+        top_k = block_output.shape[1]
+        assert block_output.shape == (N, top_k, hc_dim)
+        assert block_output.is_contiguous() and block_output.dtype == torch.bfloat16
+        assert route_weights.shape == route_ids.shape == (N, top_k)
+        assert route_weights.is_contiguous() and route_ids.is_contiguous()
+        assert route_weights.dtype == torch.float32
     if injection_logits is not None:
         assert injection_logits.shape == (N, hc_count)
         assert injection_logits.stride(1) == 1
@@ -746,6 +782,8 @@ def hc_combine_norm(
         num_warps = min(max(BLOCK_SIZE // 256, 4), 16 if N <= 64 else 8)
     _hc_combine_norm_kernel[(N * hc_count,)](
         block_output,
+        route_weights,
+        route_ids,
         residual,
         injection_logits,
         shared,
@@ -764,6 +802,7 @@ def hc_combine_norm(
         W_SHARED=norm_weight.numel() == hc_dim,
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
+        TOP_K=top_k,
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=num_warps,
     )

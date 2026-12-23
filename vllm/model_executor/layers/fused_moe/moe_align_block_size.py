@@ -127,6 +127,16 @@ def moe_align_block_size(
     """
     if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
         raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
+    # A router that also aligned these ids leaves the result on them.
+    precomputed = getattr(topk_ids, "precomputed_alignment", None)
+    if (
+        precomputed is not None
+        and precomputed[:2] == (block_size, num_experts)
+        and expert_map is None
+        and not pad_sorted_ids
+        and not return_scatter_idx
+    ):
+        return precomputed[2]
     scatter_idx = None
     if return_scatter_idx:
         scatter_idx = torch.empty(

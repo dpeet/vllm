@@ -154,19 +154,6 @@ if GDN_AITER_FUSED_DECODE_AVAILABLE:
 logger = init_logger(__name__)
 
 
-def _conv_early_trigger(num_requests: int) -> bool:
-    """Whether the recurrence may launch while the decode convolution runs.
-
-    It loads its state and metadata, which the convolution does not write, and
-    waits before it reads the rest. 8 requests keep the convolution in one wave.
-    """
-    if num_requests > 8 or not current_platform.is_device_capability(90):
-        return False
-    from vllm.models.qwen4_exp.nvidia.hopper_moe import switch
-
-    return switch("QWEN4EXP_CONV_EARLY")
-
-
 @functools.cache
 def _aiter_gdn_fused_prefill_fn() -> ModuleType | None:
     if not (current_platform.is_rocm() and rocm_aiter_ops.is_enabled()):
@@ -3505,7 +3492,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             max_query_len=state_indices.size(1),
             validate_data=False,
             enable_pdl=True,
-            early_trigger=_conv_early_trigger(num_requests),
         )
         self._forward_core_decode_spec_post_conv_fused_norm(
             mixed_qkv=mixed_qkv,

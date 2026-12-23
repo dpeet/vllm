@@ -811,7 +811,6 @@ def _causal_conv1d_update_kernel(
     HAS_NULL_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PDL_SUPPORTED: tl.constexpr,
-    EARLY_TRIGGER: tl.constexpr,
 ):
     """Causal conv1d decode step; an invalid accepted count zeroes the output."""
     # ruff: noqa: E501
@@ -990,8 +989,6 @@ def _causal_conv1d_update_kernel(
 
     if PDL_SUPPORTED:
         tl.extra.cuda.gdc_wait()
-        if EARLY_TRIGGER:
-            tl.extra.cuda.gdc_launch_dependents()
     loaded_x = tl.load(x_ptrs, mask_x, 0.0)
     tl.debug_barrier()
 
@@ -1135,7 +1132,7 @@ def _causal_conv1d_update_kernel(
         tl.store(o_ptrs, acc, mask=mask_1d)
 
     # Trigger after stores so waiting downstream CTAs don't starve multi-wave conv.
-    if PDL_SUPPORTED and not EARLY_TRIGGER:
+    if PDL_SUPPORTED:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -1153,7 +1150,6 @@ def causal_conv1d_update(
     validate_data=False,
     out: torch.Tensor | None = None,
     enable_pdl: bool = False,
-    early_trigger: bool = False,
 ):
     """x: Input tensor which can take the following shapes:
 
@@ -1190,8 +1186,6 @@ def causal_conv1d_update(
         the input is overwritten.
     enable_pdl: launch with PDL on SM90+ (preloads state/weights/bias before
         waiting on `x`).
-    early_trigger: let a dependent kernel launch before the outputs are stored.
-        Only for a grid that fits on the GPU at once.
     """
     if validate_data:
         assert null_block_id is not None
@@ -1320,7 +1314,6 @@ def causal_conv1d_update(
         HAS_NULL_BLOCK=null_block_id is not None,
         BLOCK_N=256,
         PDL_SUPPORTED=pdl_supported,
-        EARLY_TRIGGER=early_trigger,
         **pdl_kwargs,
     )
     if unsqueeze:

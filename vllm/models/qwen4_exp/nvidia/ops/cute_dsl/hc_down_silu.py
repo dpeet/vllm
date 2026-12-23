@@ -51,7 +51,7 @@ CompileKey = tuple[Any, ...]
 # Rows -> compile key on SM90 for K = 10240 (hidden 2560), measured on H200
 # between the real combine+norm and up + gate mix. Rows not listed keep the
 # default dispatch.
-SM90_PLANS: dict[int, CompileKey] = {}
+SM90_PLANS: dict[int, CompileKey] = {4: ('fma', 4, 10240, 128, 5, 128, True), 5: ('mma', 8, 5, 32, True), 6: ('mma', 8, 5, 16, True), 7: ('mma', 8, 5, 32, True), 12: ('mma', 8, 5, 16, True), 14: ('mma', 8, 5, 16, True), 16: ('mma', 8, 5, 16, True), 18: ('mma', 5, 5, 32, True), 20: ('mma', 5, 5, 32, True), 21: ('mma', 5, 5, 32, True), 24: ('mma', 5, 5, 32, True), 28: ('mma', 5, 5, 32, True)}
 # The same table as JSON, because the fastest plans differ between GPUs.
 SM90_PLANS_ENV = "QWEN4EXP_HC_DOWN_PLANS"
 _PLAN_FIELDS = {

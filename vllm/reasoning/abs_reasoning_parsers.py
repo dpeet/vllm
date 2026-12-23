@@ -31,6 +31,9 @@ class ReasoningParser:
     """
 
     engine_based_streaming: bool = False
+    # Whether a tool parser takes over the text once reasoning ends. Set by
+    # `DelegatingParser` before each streaming call.
+    tool_calls_are_parsed: bool = True
 
     def __init__(self, tokenizer: "TokenizerLike", *args, **kwargs):
         self.model_tokenizer = tokenizer

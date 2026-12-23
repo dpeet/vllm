@@ -70,6 +70,7 @@ _OPEN_REASONING_RE = re.compile(
     r"(?=" + _HEADER_PAT + r"|$)",
     re.DOTALL,
 )
+_REASONING_HEADER_RE = re.compile(r"(?:<\|start\|>assistant\s*)?to=self<\|message\|>")
 # Markers whose PREFIX could appear at the tail of an OPEN (still-streaming) body.
 _HOLDBACK_MARKERS = (_EOM, _EOT, "<|start|>", "<|message|>")
 # A trailing fragment that could still grow into a channel header (" t", " to",
@@ -181,6 +182,8 @@ class MuseReasoningParser(ReasoningParser):
     def is_reasoning_end_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
+        if self._glimmer_compat and not self.tool_calls_are_parsed:
+            return False
         return self.is_reasoning_end(list(input_ids))
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
@@ -297,6 +300,29 @@ class MuseReasoningParser(ReasoningParser):
                 pos = body_end
         return "".join(reasoning_parts), "".join(content_parts)
 
+    @classmethod
+    def _classify_with_tool_markup(
+        cls, text: str, finished: bool = False
+    ) -> tuple[str, str]:
+        """`_classify_bodies`, but from the first tool channel on, all text that
+        is not reasoning is content, framing included, as in
+        `extract_reasoning`. Unless `finished`, hold back a tail that could
+        still be framing."""
+        remainder = cls._tool_channel_remainder(text)
+        prefix = text.removesuffix(remainder)
+        if finished and not remainder:
+            prefix += _EOT
+        reasoning, content = cls._classify_bodies(prefix)
+        if remainder:
+            reasoning += cls._classify_bodies(remainder)[0]
+            markup = _STRIP_REASONING_RE.sub("", remainder)
+            markup = _STRIP_OPEN_REASONING_RE.sub("", markup)
+            header = _REASONING_HEADER_RE.search(markup, partial=True)
+            if header is not None and not finished:
+                markup = markup[: header.start()]
+            content += markup
+        return reasoning, content
+
     def get_streaming_fallback_content(
         self,
         previous_text: str,
@@ -310,8 +336,11 @@ class MuseReasoningParser(ReasoningParser):
         # The stop token is normally missing from the text. Close the last body so
         # that a tail held back as possible framing (" to", "<") is returned.
         if self._glimmer_compat:
-            previous_text += _EOT
-        _, content_body = self._classify_bodies(previous_text)
+            _, content_body = self._classify_with_tool_markup(
+                previous_text, finished=True
+            )
+        else:
+            _, content_body = self._classify_bodies(previous_text)
         remainder = content_body[len(self._emitted_content) :]
         return remainder or None
 
@@ -394,7 +423,10 @@ class MuseReasoningParser(ReasoningParser):
         emitted yet, so no framing token is ever surfaced and a delta straddling
         a channel boundary only contributes the portion inside a real body.
         """
-        if not self._tool_handoff_done:
+        # If nothing parses tool calls, their markup is content. Keep the whole
+        # stream then, or reasoning after a call would become content with it.
+        keeps_stream = self._glimmer_compat and not self.tool_calls_are_parsed
+        if not keeps_stream and not self._tool_handoff_done:
             remainder = self._tool_channel_remainder(current_text)
             if remainder:
                 prefix = current_text[: -len(remainder)]
@@ -413,7 +445,11 @@ class MuseReasoningParser(ReasoningParser):
                 return DeltaMessage(
                     reasoning=reasoning or None, content=pending + remainder
                 )
-        curr_reason, curr_content = self._classify_bodies(current_text)
+        curr_reason, curr_content = (
+            self._classify_with_tool_markup(current_text)
+            if keeps_stream
+            else self._classify_bodies(current_text)
+        )
         reasoning_delta = ""
         if curr_reason.startswith(self._emitted_reasoning) and len(curr_reason) > len(
             self._emitted_reasoning

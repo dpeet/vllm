@@ -893,6 +893,10 @@ class DelegatingParser(Parser):
 
         # Reasoning extraction
         if self._in_reasoning_phase(state):
+            if self._reasoning_parser is not None:
+                self._reasoning_parser.tool_calls_are_parsed = (
+                    self._tool_parser is not None and request.tool_choice != "none"
+                )
             delta_message = self.extract_reasoning_streaming(
                 previous_text=state.previous_text,
                 current_text=current_text,

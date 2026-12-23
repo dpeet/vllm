@@ -409,6 +409,35 @@ def test_stream_end_returns_held_answer_text_after_a_call(answer, width):
     assert _parse(raw, width, "auto") == ("", answer, ["read"])
 
 
+@pytest.mark.parametrize("width", [1, 7, 40, 10_000])
+@pytest.mark.parametrize("tool_choice", [None, "none"])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "",
+        "<|start|>assistant to=self<|message|>second<|eom|>",
+        (
+            "<|start|>assistant to=self<|message|>second<|eom|>"
+            "<|start|>assistant to=user<|message|>if x <"
+        ),
+        "<|start|>assistant to=self<|message|>second",
+    ],
+    ids=["call", "reasoning", "answer", "open-reasoning"],
+)
+def test_unparsed_call_keeps_all_reasoning_out_of_content(tail, tool_choice, width):
+    """Nothing parses the call, so its markup is content, as in the buffered
+    reply. The reasoning around it is not, whatever the delta size."""
+    raw = f" to=self<|message|>first<|eom|>{_call('read')}<|eom|>{tail}"
+    _, buffered, _ = _parse(raw, None, tool_choice)
+    reasoning, content, calls = _parse(raw, width, tool_choice)
+    assert reasoning == "first" + ("second" if "second" in tail else "")
+    assert buffered.strip().removeprefix("<|start|>assistant ") == content
+    assert not calls
+
+    hidden = _parse(raw, width, tool_choice, include_reasoning=False)
+    assert hidden == ("", content, [])
+
+
 def test_truncated_cot_no_toolcall_nonstreaming():
     out = MuseGlimmerToolParser.extract_tool_calls(T, RAW_TRUNCATED, _fake_req())
     assert not out.tools_called and out.tool_calls == []

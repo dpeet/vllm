@@ -56,6 +56,9 @@ _DEFAULTS = {
 
 # The route kernel is one CTA with a warp per token, and a CTA holds 32 warps.
 MAX_ROWS = 32
+# Most rows whose expert GEMMs and activation launch early. At 20 rows the early
+# launch lost 0.2 to 0.8 us a layer in all five H100 runs.
+EARLY_MAX_ROWS = 16
 NUM_EXPERTS = 512
 TOP_K = 10
 
@@ -360,15 +363,15 @@ def merge_tiles(ours: list[tuple[int, int, dict]], table: list) -> list:
 
 
 def launch_early(table: list) -> list:
-    """The tuning table with PDL on for the row counts this module handles.
+    """The tuning table with PDL on up to EARLY_MAX_ROWS rows.
 
     Humming's SM90 heuristics leave PDL off. With it an indexed GEMM waits for
     the kernel before it, then reads routes and activations, so results are the
     same; only its launch overlaps.
     """
-    split = merge_tiles([], [*table, (0, MAX_ROWS * TOP_K, None)])
+    split = merge_tiles([], [*table, (0, EARLY_MAX_ROWS * TOP_K, None)])
     return [
-        [lo, hi, plan | {"use_pdl": True} if hi <= MAX_ROWS * TOP_K else plan]
+        [lo, hi, plan | {"use_pdl": True} if hi <= EARLY_MAX_ROWS * TOP_K else plan]
         for lo, hi, plan in split
     ]
 
@@ -383,7 +386,7 @@ def _install_tuning(experts: "HummingIndexedExperts", on: list[str]) -> None:
         setattr(experts, f"{name}_tuning_config", table)
         setattr(experts, f"{name}_tuning_config_str", json.dumps(table))
     if "QWEN4EXP_EXPERT_EARLY" in on:
-        experts.activation_early_max_rows = MAX_ROWS * TOP_K
+        experts.activation_early_max_rows = EARLY_MAX_ROWS * TOP_K
 
 
 def enable_hopper_moe(runner: "MoERunner") -> "HummingIndexedExperts | None":

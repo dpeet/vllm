@@ -13,7 +13,9 @@ both with PDL. Above M=48 the model runs the SM100 tcgen05 down+inject+SiLU
 kernel (`hc_down_silu_sm100`); elsewhere it uses its Linear module.
 """
 
+import json
 import logging
+import os
 import sys
 from collections.abc import Iterable
 from functools import lru_cache, partial
@@ -50,6 +52,38 @@ CompileKey = tuple[Any, ...]
 # between the real combine+norm and up + gate mix. Rows not listed keep the
 # default dispatch.
 SM90_PLANS: dict[int, CompileKey] = {}
+# The same table as JSON, because the fastest plans differ between GPUs.
+SM90_PLANS_ENV = "QWEN4EXP_HC_DOWN_PLANS"
+_PLAN_FIELDS = {
+    "fma": {"threads": int, "ahead": int, "regs": int, "early": bool},
+    "mma": {"split": int, "stages": int, "tile_n": int, "early": bool},
+}
+
+
+def parse_sm90_plans(raw: str) -> dict[int, CompileKey]:
+    """Parse QWEN4EXP_HC_DOWN_PLANS: `{"<rows>": {"kind": "fma" or "mma", ...}}`.
+
+    A plan sets every field of its kind in `_PLAN_FIELDS`. Anything else raises,
+    because a dropped plan would look like one that did not help.
+    """
+    try:
+        entries = json.loads(raw).items()
+    except (AttributeError, ValueError) as e:
+        raise ValueError(f"{SM90_PLANS_ENV}: not a JSON object: {e}") from None
+    plans: dict[int, CompileKey] = {}
+    for rows, entry in entries:
+        given = dict(entry) if isinstance(entry, dict) else {}
+        kind = given.pop("kind", None)
+        fields = _PLAN_FIELDS.get(kind, {})
+        # `type` instead of isinstance, because bool is an int.
+        types = {name: type(value) for name, value in given.items()}
+        if not fields or types != fields or not 1 <= int(rows) <= MAX_FUSED_M:
+            raise ValueError(f"{SM90_PLANS_ENV}: bad plan for {rows} rows: {entry!r}")
+        values = [given[name] for name in fields]
+        plans[int(rows)] = (
+            ("fma", int(rows), 10240, *values) if kind == "fma" else ("mma", *values)
+        )
+    return plans
 
 
 class HcDownSiluGemm:
@@ -67,11 +101,11 @@ class HcDownSiluGemm:
             if current_platform.is_device_capability_family(120)
             else _SM100F_TUNED_SPLITK
         )
-        self._sm90_plans = (
-            SM90_PLANS
-            if k == 10240 and current_platform.is_device_capability(90)
-            else {}
-        )
+        self._sm90_plans: dict[int, CompileKey] = {}
+        if k == 10240 and current_platform.is_device_capability(90):
+            raw = os.environ.get(SM90_PLANS_ENV)
+            self._sm90_plans = parse_sm90_plans(raw) if raw else SM90_PLANS
+            logger.info("HC down projection plans: %s", self._sm90_plans)
         self._compiled: dict[CompileKey, Any] = {}
         self._warmup_m: set[int] = set()
         self._warmup_registered = False

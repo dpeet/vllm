@@ -22,6 +22,7 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+import os
 from collections.abc import Callable
 
 import torch
@@ -61,7 +62,9 @@ from .ops.hc import (
 )
 
 # Most rows that use the fused up projection + gate mix on SM90; it takes 32.
-SM90_UP_FUSED_MAX_M = 16
+SM90_UP_FUSED_MAX_M = int(os.environ.get("QWEN4EXP_HC_UP_FUSED_MAX_ROWS", "16"))
+if not 1 <= SM90_UP_FUSED_MAX_M <= 32:
+    raise ValueError("QWEN4EXP_HC_UP_FUSED_MAX_ROWS must be between 1 and 32")
 # Most rows whose combine+norm loads the residual ahead of the PDL wait.
 SM90_PRELOAD_MAX_M = 32
 

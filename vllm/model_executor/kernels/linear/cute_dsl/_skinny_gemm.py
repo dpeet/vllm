@@ -35,6 +35,7 @@ class CuteSkinnyGemm:
         use_pdl: bool = False,
         use_elect_one: bool = True,
         static_k: int | None = None,
+        early_trigger: bool = False,
     ) -> None:
         if block_size % cute.arch.WARP_SIZE != 0:
             raise ValueError("block_size must be a multiple of the warp size")
@@ -53,6 +54,8 @@ class CuteSkinnyGemm:
         self.use_pdl = use_pdl
         self.use_elect_one = use_elect_one
         self.static_k = static_k
+        # Let the next kernel launch once this one's inputs are ready.
+        self.early_trigger = use_pdl and early_trigger
         self.num_warps = block_size // cute.arch.WARP_SIZE
 
     @cute.jit
@@ -171,6 +174,8 @@ class CuteSkinnyGemm:
 
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+                if const_expr(self.early_trigger):
+                    cute.arch.griddepcontrol_launch_dependents()
 
             for k_tile in cutlass.range_constexpr(num_k_tiles):
                 if const_expr(k_tile < _PREFETCH_TILES):
@@ -196,6 +201,8 @@ class CuteSkinnyGemm:
         else:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
+                if const_expr(self.early_trigger):
+                    cute.arch.griddepcontrol_launch_dependents()
 
             num_k_tiles = k_extent // k_tile_size
             for k_tile in cutlass.range(num_k_tiles, unroll=self.k_unroll):
@@ -257,5 +264,5 @@ class CuteSkinnyGemm:
                         total += gResidual[mi, n_idx].to(cutlass.Float32)
                     gC[mi, n_idx] = cutlass.Float32(total).to(self.element_type)
 
-        if const_expr(self.use_pdl):
+        if const_expr(self.use_pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()

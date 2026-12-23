@@ -256,7 +256,17 @@ def test_skinny_gemm_key(cache_dir, fake_io, monkeypatch):
         sg.ShapeDynamicSkinnyGemm, "_use_pdl", staticmethod(lambda: use_pdl["value"])
     )
 
-    def fake_uncached(self, dtype, config, has_residual, pdl, elect_one, options):
+    early = {"value": False}
+    monkeypatch.setattr(
+        sg.ShapeDynamicSkinnyGemm,
+        "_early_trigger",
+        staticmethod(lambda: early["value"]),
+    )
+
+    def fake_uncached(
+        self, dtype, config, has_residual, pdl, elect_one, options, early_trigger
+    ):
+        assert early_trigger is early["value"]
         assert pdl is use_pdl["value"]
         return FakeCompiled()
 
@@ -271,7 +281,11 @@ def test_skinny_gemm_key(cache_dir, fake_io, monkeypatch):
     g._compile(torch.bfloat16, cfg, False)
     assert len(files(cache_dir)) == 5
 
-    use_pdl["value"] = True
+    use_pdl["value"] = early["value"] = True
+    g._compile(torch.bfloat16, cfg, False)
+    assert len(files(cache_dir)) == 6
+
+    early["value"] = False
     g2 = sg.ShapeDynamicSkinnyGemm()
     g2._compile(torch.bfloat16, cfg, False)
     assert g2._compiled[(torch.bfloat16, cfg, False)][0] == "loaded"

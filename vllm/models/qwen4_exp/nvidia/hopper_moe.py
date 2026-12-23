@@ -12,8 +12,11 @@ environment, which falls back to `_DEFAULTS`:
 - `QWEN4EXP_EXPERT_EARLY`: the expert GEMMs and the activation between them
   launch while the kernel before each one still runs (PDL).
 - `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs.
+- `QWEN4EXP_GEMM_EARLY`: the skinny BF16 GEMMs let the next kernel launch once
+  their inputs are ready (used in `skinny_gemm.py`).
 
-All but the last are written to be bit-identical to the kernels they replace.
+All but the expert tiles are written to be bit-identical to the kernels they
+replace.
 """
 
 import ctypes
@@ -43,6 +46,7 @@ _DEFAULTS = {
     "QWEN4EXP_FUSED_REDUCE": "0",
     "QWEN4EXP_EXPERT_EARLY": "0",
     "QWEN4EXP_EXPERT_TILES": "0",
+    "QWEN4EXP_GEMM_EARLY": "0",
 }
 
 # The route kernel is one CTA with a warp per token, and a CTA holds 32 warps.

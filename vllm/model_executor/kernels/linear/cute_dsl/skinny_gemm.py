@@ -115,6 +115,16 @@ class ShapeDynamicSkinnyGemm:
 
         return current_platform.is_arch_support_pdl()
 
+    @staticmethod
+    def _early_trigger() -> bool:
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_device_capability(90):
+            return False
+        from vllm.models.qwen4_exp.nvidia.hopper_moe import switch
+
+        return switch("QWEN4EXP_GEMM_EARLY")
+
     def _compile(
         self,
         dtype: torch.dtype,
@@ -128,10 +138,19 @@ class ShapeDynamicSkinnyGemm:
 
         use_pdl = self._use_pdl()
         use_elect_one = current_platform.has_device_capability(90)
+        early_trigger = self._early_trigger()
         options = "--enable-tvm-ffi --ptxas-options -maxrregcount=64"
         self._compiled[(dtype, config, has_residual)] = cached_cute_compile(
             "shape-dynamic-skinny-gemm",
-            (dtype, config, has_residual, use_pdl, use_elect_one, options),
+            (
+                dtype,
+                config,
+                has_residual,
+                use_pdl,
+                use_elect_one,
+                early_trigger,
+                options,
+            ),
             partial(
                 self._compile_uncached,
                 dtype,
@@ -140,6 +159,7 @@ class ShapeDynamicSkinnyGemm:
                 use_pdl,
                 use_elect_one,
                 options,
+                early_trigger,
             ),
             (sys.modules[__name__], _skinny_gemm),
         )
@@ -152,6 +172,7 @@ class ShapeDynamicSkinnyGemm:
         use_pdl: bool,
         use_elect_one: bool,
         options: str,
+        early_trigger: bool = False,
     ) -> Any:
         import cutlass.cute as cute
         from quack.compile_utils import make_fake_tensor
@@ -183,6 +204,7 @@ class ShapeDynamicSkinnyGemm:
             block_size=config.block_size,
             outputs_per_block=config.outputs_per_block,
             vector_width=config.vector_width,
+            early_trigger=early_trigger,
             k_unroll=config.k_unroll,
             has_residual=has_residual,
             use_pdl=use_pdl,

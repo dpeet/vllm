@@ -75,6 +75,7 @@ from .params import (
     merge_kwargs,
     recursively_merge_kwargs,
 )
+from .segment_cache import MessageTokenCache
 from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
@@ -191,6 +192,7 @@ class BaseRenderer(ABC, Generic[_T]):
             self._tokenize_text_prompt, executor=self._executor
         )
         self._async_tokenizer_decode = make_async(self._decode, executor=self._executor)
+        self._message_token_cache = MessageTokenCache()
 
         self.mm_processor: BaseMultiModalProcessor | None = None
 
@@ -881,6 +883,10 @@ class BaseRenderer(ABC, Generic[_T]):
         kwargs = params.get_encode_kwargs()
         if explicit:
             kwargs["return_offsets_mapping"] = True
+        elif not want_offsets:
+            ids = self._message_token_cache.encode(tokenizer, text, kwargs)
+            if ids is not None:
+                return self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         encoding = tokenizer(text, **kwargs)
         return self._build_tokens_prompt(
             encoding["input_ids"],

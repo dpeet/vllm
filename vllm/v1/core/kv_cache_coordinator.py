@@ -433,12 +433,10 @@ class KVCacheCoordinator(ABC):
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
         tables = []
-        held: list[KVCacheBlock] = []
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
-            held.extend(manager.pop_held_blocks(request.request_id))
-        return self._order_blocks_for_free(tables) + held
+        return self._order_blocks_for_free(tables)
 
     def _order_blocks_for_free(
         self, tables: list[list[KVCacheBlock]]

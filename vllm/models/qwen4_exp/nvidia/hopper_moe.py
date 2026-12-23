@@ -407,7 +407,8 @@ def merge_tiles(ours: list[tuple[int, int, dict]], table: list) -> list:
 
 
 def launch_early(table: list) -> list:
-    """The tuning table with PDL on up to EARLY_MAX_ROWS rows.
+    """The tuning table with PDL on up to EARLY_MAX_ROWS rows,
+    unless a plan sets `use_pdl` itself.
 
     Humming's SM90 heuristics leave PDL off. With it an indexed GEMM waits for
     the kernel before it, then reads routes and activations, so results are the
@@ -415,7 +416,7 @@ def launch_early(table: list) -> list:
     """
     split = merge_tiles([], [*table, (0, EARLY_MAX_ROWS * TOP_K, None)])
     return [
-        [lo, hi, plan | {"use_pdl": True} if hi <= EARLY_MAX_ROWS * TOP_K else plan]
+        [lo, hi, {"use_pdl": True} | plan if hi <= EARLY_MAX_ROWS * TOP_K else plan]
         for lo, hi, plan in split
     ]
 

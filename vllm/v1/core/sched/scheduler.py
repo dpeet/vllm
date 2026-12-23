@@ -40,6 +40,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.utils.math_utils import round_down
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -1721,6 +1722,16 @@ class Scheduler(SchedulerInterface):
                     # manager. Encoder-decoder models allocate only after scheduling.
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
+                    if (
+                        num_new_local_computed_tokens % self.block_size
+                        and self.kv_cache_manager.usage == 0
+                    ):
+                        # The CoW sources of a sub-block hit come on top of the
+                        # request's own blocks. In an empty pool no block will
+                        # ever free up for them: retry with a whole-block hit.
+                        request.prefix_cache_hit_limit = round_down(
+                            num_new_local_computed_tokens, self.block_size
+                        )
                     stopped_on_kv = True
                     break
 

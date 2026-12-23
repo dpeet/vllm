@@ -17,7 +17,7 @@ import logging
 import sys
 from collections.abc import Iterable
 from functools import lru_cache, partial
-from typing import Any, Literal
+from typing import Any
 
 import torch
 
@@ -41,8 +41,14 @@ _SM120F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
     **{m: (2, 4, 16) for m in range(17, MAX_FUSED_M + 1)},
 }
 
-# FMA: (backend, M, K, threadblock_size); MMA: (backend, split_k, stages, tile_n).
-CompileKey = tuple[Literal["fma", "mma"], int, int, int]
+# FMA: (backend, M, K, threadblock_size[, weight tiles read before the PDL wait,
+# maxrregcount]); MMA: (backend, split_k, stages, tile_n).
+CompileKey = tuple[Any, ...]
+
+# Rows -> compile key on SM90 for K = 10240 (hidden 2560), measured on H200
+# between the real combine+norm and up + gate mix. Rows not listed keep the
+# default dispatch.
+SM90_PLANS: dict[int, CompileKey] = {}
 
 
 class HcDownSiluGemm:
@@ -60,11 +66,18 @@ class HcDownSiluGemm:
             if current_platform.is_device_capability_family(120)
             else _SM100F_TUNED_SPLITK
         )
+        self._sm90_plans = (
+            SM90_PLANS
+            if k == 10240 and current_platform.is_device_capability(90)
+            else {}
+        )
         self._compiled: dict[CompileKey, Any] = {}
         self._warmup_m: set[int] = set()
         self._warmup_registered = False
 
     def dispatch(self, m: int) -> CompileKey:
+        if m in self._sm90_plans:
+            return self._sm90_plans[m]
         if m <= 4 or self.k < 2048:
             return ("fma", m, self.k, 128)
         return ("mma", *self._splitk_plans[m])
@@ -82,7 +95,8 @@ class HcDownSiluGemm:
         else:
             from . import _hc_down_silu_fma as kernel_module  # type: ignore[no-redef]
 
-            options = "--enable-tvm-ffi --ptxas-options -maxrregcount=64"
+            regs = compile_key[5] if len(compile_key) > 4 else 64
+            options = f"--enable-tvm-ffi --ptxas-options -maxrregcount={regs}"
         # rank, hc and the prefetch flag are baked into the kernel while N and K
         # are sym_int (the MMA key doesn't even carry K), so all of them key it.
         self._compiled[compile_key] = cached_cute_compile(
@@ -124,14 +138,19 @@ class HcDownSiluGemm:
         else:
             from ._hc_down_silu_fma import HcDownSiluFma
 
-            _, M, K, threadblock_size = compile_key
+            M, K, threadblock_size = compile_key[1:4]
+            ahead = compile_key[4] if len(compile_key) > 4 else None
             gemm = HcDownSiluFma(
                 k=K,
                 threadblock_size=threadblock_size,
-                prefetch_pdl_weights=self._prefetch_pdl_weights,
+                prefetch_pdl_weights=(
+                    self._prefetch_pdl_weights if ahead is None else ahead > 0
+                ),
                 rank=self.rank,
                 hc=self.hc,
             )
+            if ahead is not None:
+                gemm.main_prefetch_tiles = min(gemm.main_tiles, ahead)
             extra_args = (M, K, 1)  # runtime N placeholder
 
         hidden_states = make_fake_tensor(BFloat16, (M, K), divisibility=8)

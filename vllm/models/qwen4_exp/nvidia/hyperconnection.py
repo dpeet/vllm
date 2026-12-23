@@ -57,6 +57,9 @@ from .ops.hc import (
     hc_up_gate_mix_triton_supported,
 )
 
+# Most rows that use the fused up projection + gate mix on SM90; it takes 32.
+SM90_UP_FUSED_MAX_M = 16
+
 
 # ---------------------------------------------------------------------------
 # Gated-residual variant
@@ -263,7 +266,7 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm90:
-            if self._use_hc_up_gate_mix_small_m and num_tokens <= 16:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= SM90_UP_FUSED_MAX_M:
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)

@@ -2150,15 +2150,11 @@ class MambaManager(SingleTypeKVCacheManager):
             # turn can resume from it. When that grid is coarser than the Mamba
             # block, the held state lags behind the running state and needs a
             # third block next to the usual two (previous state copied from, and
-            # current state). Mamba and attention blocks normally have the same
-            # token size, so in practice this happens only with DCP > 1, where
-            # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
-            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-            attn_block_size = vllm_config.cache_config.block_size or block_size
+            # current state).
+            cache_config = vllm_config.cache_config
             decode_hold = int(
-                vllm_config.cache_config.prefix_cache_retention_interval == 0
-                and attn_block_size * dcp_size > block_size
+                cache_config.prefix_cache_retention_interval == 0
+                and (cache_config.scheduler_block_size or block_size) > block_size
             )
             # One more block for the retained latest prompt checkpoint.
             return (

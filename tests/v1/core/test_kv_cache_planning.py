@@ -1615,6 +1615,27 @@ def test_hidden_state_group_preserves_hybrid_prefix_cache_granularity():
     ) == (544, 136)
 
 
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("attn_block_size", [16, 64])
+def test_mamba_capacity_uses_the_groups_common_grid(attn_block_size, dcp_size):
+    """The state held at the last common boundary needs its own block whenever
+    any group makes the common grid coarser than the Mamba block, also once the
+    engine has set `block_size` to the smallest group's."""
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=256))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.cache_config.prefix_cache_retention_interval = 0
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    layers = {
+        "attn": new_kv_cache_layer(block_size=attn_block_size),
+        "mamba": new_mamba_layer(enable_prefix_caching=True, num_speculative_blocks=0),
+    }
+    groups = kv_cache_planning.get_global_kv_cache_groups(vllm_config, [layers])
+    vllm_config.cache_config.block_size = min(g.block_size for g in groups)
+    [mamba] = [g for g in groups if g.manager_cls is MambaManager]
+    held_apart = attn_block_size * dcp_size > mamba.block_size
+    assert mamba.max_allocated_blocks_per_request(vllm_config) == 3 + held_apart
+
+
 def test_multi_run_layer_compact_strides_place_hoisted_heads():
     """A layer-compact run region is its own dense allocation: under LHBNC the head
     groups sit between the layers and the blocks, so a run's block stride is one head

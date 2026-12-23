@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_config_builder import (
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    resolve_dcp_kv_block_size,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1503,7 +1504,15 @@ def get_global_kv_cache_groups(
     # Get global KV cache groups. This also handles spec unification for
     # hybrid models when disable_hybrid_kv_cache_manager is enabled.
     # After this call, merged_layer_configs may be modified in-place.
-    return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
+    groups = get_kv_cache_groups_from_builder(
+        builder, vllm_config, merged_layer_configs
+    )
+    # The groups' capacity needs depend on their common block grid.
+    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+    vllm_config.cache_config.scheduler_block_size = math.lcm(
+        *(resolve_dcp_kv_block_size(group, dcp_size) for group in groups)
+    )
+    return groups
 
 
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):

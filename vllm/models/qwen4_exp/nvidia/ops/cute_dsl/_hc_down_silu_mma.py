@@ -73,11 +73,13 @@ class HcDownSiluMma:
         split_k: int = 8,
         rank: int = 320,
         hc: int = 4,
+        early_trigger: bool = False,
     ):
         self.ab_dtype = ab_dtype
         self.acc_dtype = acc_dtype
         self.rank = rank
         self.hc = hc
+        self.early_trigger = early_trigger  # see HcDownSiluFma
         self.tile_m = 16
         self.tile_n = tile_n
         self.tile_k = tile_k
@@ -339,6 +341,8 @@ class HcDownSiluMma:
                 pred=tBpB,
             )
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(self.early_trigger):
+                cute.arch.griddepcontrol_launch_dependents()
             cute.copy(
                 tiled_copy_A,
                 tAgA[None, None, None, k_start],
@@ -504,8 +508,9 @@ class HcDownSiluMma:
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()  # peer DSMEM stores are now visible
 
-            if mma_tidx == 0:
-                cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(not self.early_trigger):  # noqa: SIM102
+                if mma_tidx == 0:
+                    cute.arch.griddepcontrol_launch_dependents()
             cute.arch.sync_threads()
 
             # Reduce split-K partials, apply the fused mHC SiLU epilogue, and

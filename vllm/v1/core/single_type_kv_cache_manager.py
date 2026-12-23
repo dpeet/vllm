@@ -2152,9 +2152,15 @@ class MambaManager(SingleTypeKVCacheManager):
             # third block next to the usual two (previous state copied from, and
             # current state).
             cache_config = vllm_config.cache_config
+            # Some callers run before the grid is recorded; the attention block is
+            # the closest stand-in then.
+            common_block_size = cache_config.scheduler_block_size or (
+                (cache_config.block_size or block_size)
+                * vllm_config.parallel_config.decode_context_parallel_size
+            )
             decode_hold = int(
                 cache_config.prefix_cache_retention_interval == 0
-                and (cache_config.scheduler_block_size or block_size) > block_size
+                and common_block_size > block_size
             )
             # One more block for the retained latest prompt checkpoint.
             return (

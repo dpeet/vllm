@@ -7191,11 +7191,19 @@ def test_mamba_decode_retains_only_latest_common_boundary(
 
 
 @pytest.mark.parametrize(
-    "scheduler_block_size,retention_interval,expected_blocks",
-    [(16, 0, 3), (128, 0, 4), (128, None, 3)],
+    "scheduler_block_size,attn_block_size,dcp,retention_interval,expected_blocks",
+    [
+        (16, 16, 1, 0, 3),
+        (128, 16, 1, 0, 4),
+        (128, 16, 1, None, 3),
+        # Not recorded yet: the attention block stands in for the common grid.
+        (None, 16, 1, 0, 3),
+        (None, 16, 8, 0, 4),
+        (None, 128, 1, 0, 4),
+    ],
 )
 def test_mamba_decode_common_boundary_capacity_reservation(
-    scheduler_block_size, retention_interval, expected_blocks
+    scheduler_block_size, attn_block_size, dcp, retention_interval, expected_blocks
 ):
     """Only mismatched-grid sparse retention reserves an extra Mamba state
     beyond the current, previous and retained checkpoint states."""
@@ -7203,8 +7211,10 @@ def test_mamba_decode_common_boundary_capacity_reservation(
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             scheduler_block_size=scheduler_block_size,
+            block_size=attn_block_size,
             prefix_cache_retention_interval=retention_interval,
         ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
     )
     mamba_group = config.kv_cache_groups[1]
     assert (

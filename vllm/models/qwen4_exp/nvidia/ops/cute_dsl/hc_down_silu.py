@@ -42,7 +42,8 @@ _SM120F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
 }
 
 # FMA: (backend, M, K, threadblock_size[, weight tiles read before the PDL wait,
-# maxrregcount]); MMA: (backend, split_k, stages, tile_n).
+# maxrregcount, early trigger]); MMA: (backend, split_k, stages, tile_n[, early
+# trigger]).
 CompileKey = tuple[Any, ...]
 
 # Rows -> compile key on SM90 for K = 10240 (hidden 2560), measured on H200
@@ -125,7 +126,7 @@ class HcDownSiluGemm:
         if compile_key[0] == "mma":
             from ._hc_down_silu_mma import HcDownSiluMma
 
-            _, split_k, num_stages, tile_n = compile_key
+            split_k, num_stages, tile_n = compile_key[1:4]
             M, K = cute.sym_int(), cute.sym_int()
             gemm = HcDownSiluMma(
                 tile_n=tile_n,
@@ -133,6 +134,7 @@ class HcDownSiluGemm:
                 split_k=split_k,
                 rank=self.rank,
                 hc=self.hc,
+                early_trigger=len(compile_key) > 4 and compile_key[4],
             )
             extra_args = ()
         else:
@@ -148,6 +150,7 @@ class HcDownSiluGemm:
                 ),
                 rank=self.rank,
                 hc=self.hc,
+                early_trigger=len(compile_key) > 6 and compile_key[6],
             )
             if ahead is not None:
                 gemm.main_prefetch_tiles = min(gemm.main_tiles, ahead)

@@ -12,8 +12,10 @@ environment, which falls back to `_DEFAULTS`:
 - `QWEN4EXP_EXPERT_EARLY`: the expert GEMMs and the activation between them
   launch while the kernel before each one still runs (PDL).
 - `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs.
+- `QWEN4EXP_COMBINE_PRELOAD`: HyperConnection combine+norm reads the residual
+  before it waits for the kernel in front of it (used in `hyperconnection.py`).
 
-All but the last are written to be bit-identical to the kernels they replace.
+All but the expert tiles are written to be bit-identical to the kernels they replace.
 """
 
 import ctypes
@@ -43,6 +45,7 @@ _DEFAULTS = {
     "QWEN4EXP_FUSED_REDUCE": "1",
     "QWEN4EXP_EXPERT_EARLY": "1",
     "QWEN4EXP_EXPERT_TILES": "0",
+    "QWEN4EXP_COMBINE_PRELOAD": "1",
 }
 
 # The route kernel is one CTA with a warp per token, and a CTA holds 32 warps.

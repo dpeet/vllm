@@ -668,6 +668,7 @@ def _hc_combine_norm_kernel(
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     TOP_K: tl.constexpr,
+    PRELOAD: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
@@ -680,6 +681,13 @@ def _hc_combine_norm_kernel(
     # same flattened HC layout as the residual.
     w_offs = offs_inner if W_SHARED else offs
 
+    if PRELOAD:
+        # The residual was written by the previous combine. At least the down
+        # projection has waited for that one before this kernel could launch,
+        # so both loads may go ahead of the wait.
+        res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
+        w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
+
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
         # Early at every M on purpose: neutral at large M, faster at small M.
@@ -687,7 +695,8 @@ def _hc_combine_norm_kernel(
 
     # Start the uncached residual load first, then issue the other combine
     # loads before consuming any of them.
-    res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
+    if not PRELOAD:
+        res = tl.load(res_ptr + row * stride_res + offs, mask_inner, other=0.0)
     if inj_ptr is not None:
         inj = tl.load(inj_ptr + row * stride_inj + stream)
     if route_w_ptr is not None:
@@ -720,14 +729,14 @@ def _hc_combine_norm_kernel(
     # Round the materialized combine result before normalization. This matches
     # the unfused combine -> RMSNorm boundary.
     out = (res.to(tl.float32) + block.to(tl.float32)).to(out_ptr.dtype.element_ty)
-    if inj_ptr is None:
+    if inj_ptr is None and not PRELOAD:
         w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
     tl.store(out_ptr + row * stride_out + offs, out, mask=mask_inner)
 
     out = out.to(tl.float32)
     rrms = tl.rsqrt(tl.sum(out * out) / HC_DIM + EPS)
 
-    if inj_ptr is not None:
+    if inj_ptr is not None and not PRELOAD:
         # Loading the weight earlier helps decode but keeps the tile live across
         # the reduction and regresses larger batches, so defer it to the norm.
         w = tl.load(w_ptr + w_offs, mask_inner, other=0.0)
@@ -743,7 +752,12 @@ def hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    preload: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """`preload` reads the residual and the norm weight before the PDL wait. The
+    caller must know that the kernel which wrote `residual` has finished once
+    this one can launch: a later kernel waited for it before it let any
+    dependent launch."""
     routes = (
         block_output.routes if isinstance(block_output, GatedSharedMoEOutput) else None
     )
@@ -803,6 +817,7 @@ def hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         TOP_K=top_k,
+        PRELOAD=preload,
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=num_warps,
     )

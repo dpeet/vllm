@@ -37,6 +37,7 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from .hopper_moe import switch
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
     SM100_DOWN_MIN_M,
@@ -59,6 +60,8 @@ from .ops.hc import (
 
 # Most rows that use the fused up projection + gate mix on SM90; it takes 32.
 SM90_UP_FUSED_MAX_M = 16
+# Most rows whose combine+norm loads the residual ahead of the PDL wait.
+SM90_PRELOAD_MAX_M = 32
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +95,11 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        self._combine_preload = (
+            switch("QWEN4EXP_COMBINE_PRELOAD")
+            and current_platform.is_device_capability(90)
+            and not envs.VLLM_BATCH_INVARIANT
+        )
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -320,6 +328,9 @@ class GatedResidual(nn.Module):
             self.hc_norm.weight,
             self.config.rms_norm_eps,
             self.hc_count,
+            preload=(
+                self._combine_preload and hidden_states.shape[0] <= SM90_PRELOAD_MAX_M
+            ),
         )
 
         lowrank, injection = self._down_and_inject(xn)

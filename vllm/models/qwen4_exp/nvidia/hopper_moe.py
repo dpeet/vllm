@@ -11,7 +11,8 @@ environment, which falls back to `_DEFAULTS`:
   HyperConnection combine+norm instead of as its own launch.
 - `QWEN4EXP_EXPERT_EARLY`: the expert GEMMs and the activation between them
   launch while the kernel before each one still runs (PDL).
-- `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs.
+- `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs, from
+  `QWEN4EXP_EXPERT_TILE_PLANS` or else `EXPERT_TILES`.
 - `QWEN4EXP_GEMM_EARLY`: the skinny BF16 GEMMs let the next kernel launch once
   their inputs are ready (used in `skinny_gemm.py`).
 
@@ -58,7 +59,10 @@ NUM_EXPERTS = 512
 TOP_K = 10
 
 # sublayer -> (first row count, last row count, Humming tuning config)
-EXPERT_TILES: dict[str, list[tuple[int, int, dict[str, Any]]]] = {"w13": [], "w2": []}
+ExpertTiles = dict[str, list[tuple[int, int, dict[str, Any]]]]
+EXPERT_TILES: ExpertTiles = {"w13": [], "w2": []}
+# The same table as JSON, because the fastest tiles differ between GPUs.
+EXPERT_TILE_PLANS_ENV = "QWEN4EXP_EXPERT_TILE_PLANS"
 
 # Selection and weights follow `topkGating` with FULL_WARP_SELECT in
 # csrc/moe/topk_softmax_kernels.cu operation for operation, so that ids, order
@@ -339,6 +343,46 @@ class SmallBatchRouter:
         return small_batch_route(logits, block_size, get_moe_padding_mask(rows))
 
 
+def parse_expert_tiles(raw: str) -> ExpertTiles:
+    """Parse QWEN4EXP_EXPERT_TILE_PLANS.
+
+    It is `{"w13": [[first rows, last rows, plan], ...], "w2": [...]}`. Anything
+    that could not apply raises, because a dropped plan would look like one that
+    did not help.
+    """
+
+    def fail(message: str) -> ValueError:
+        return ValueError(f"{EXPERT_TILE_PLANS_ENV}: {message}")
+
+    try:
+        tiles = json.loads(raw)
+    except ValueError as e:
+        raise fail(f"not valid JSON: {e}") from None
+    if not isinstance(tiles, dict) or not tiles or set(tiles) - set(EXPERT_TILES):
+        raise fail(f"expected an object with the keys {sorted(EXPERT_TILES)}")
+    table: ExpertTiles = {}
+    for name in EXPERT_TILES:
+        table[name], covered = [], set()
+        for entry in tiles.get(name, []):
+            try:
+                first, last, plan = entry
+                rows = range(first, last + 1)
+                shapes = [plan["block_shape"], plan["warp_shape"]]
+            except (KeyError, TypeError, ValueError):
+                raise fail(
+                    f"{name} entry {entry!r} is not [first, last, plan]"
+                ) from None
+            if not rows or first < 1 or last > MAX_ROWS or covered.intersection(rows):
+                raise fail(
+                    f"{name} rows {first} to {last} are empty, taken or too many"
+                )
+            if any(len(shape) != 3 for shape in shapes):
+                raise fail(f"{name} entry {entry!r} has a shape without 3 sizes")
+            covered.update(rows)
+            table[name].append((first, last, plan))
+    return table
+
+
 def block_size_for(table: list, routes: int) -> int | None:
     """Rows per block of the tuning config that serves `routes` routed rows."""
     return next((c["block_shape"][0] for lo, hi, c in table if lo < routes <= hi), None)
@@ -372,10 +416,12 @@ def launch_early(table: list) -> list:
 
 
 def _install_tuning(experts: "HummingIndexedExperts", on: list[str]) -> None:
-    for name, tiles in EXPERT_TILES.items():
+    raw = os.environ.get(EXPERT_TILE_PLANS_ENV)
+    for name, tiles in (parse_expert_tiles(raw) if raw else EXPERT_TILES).items():
         table = getattr(experts, f"{name}_tuning_config")
         if "QWEN4EXP_EXPERT_TILES" in on:
             table = merge_tiles(tiles, table)
+            logger.info_once("Expert GEMM %s: %d tile plans", name, len(tiles))
         if "QWEN4EXP_EXPERT_EARLY" in on:
             table = launch_early(table)
         setattr(experts, f"{name}_tuning_config", table)

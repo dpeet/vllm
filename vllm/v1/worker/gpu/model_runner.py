@@ -65,7 +65,10 @@ from vllm.model_executor.layers.quantization.online.lm_head import (
     refresh_quantized_lm_heads,
 )
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.model_executor.model_loader.reload.inplace import reload_weights
+from vllm.model_executor.model_loader.reload.inplace import (
+    reload_weights,
+    validate_weight_reload,
+)
 from vllm.model_executor.model_loader.utils import (
     get_draft_load_config,
     log_layer_backends,
@@ -702,6 +705,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and draft_config is not vllm_config.model_config
             and draft_config.model == vllm_config.model_config.model
         ):
+            # The target can still refuse, so ask it before writing the draft.
+            validate_weight_reload(model)
             draft_vllm_config = spec.apply_draft_overrides(vllm_config)
             with self.draft_context(), set_current_vllm_config(draft_vllm_config):
                 reload_weights(

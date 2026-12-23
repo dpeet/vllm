@@ -26,6 +26,7 @@ __all__ = [
     "get_parameter_for_reload",
     "reload_weights",
     "reload_weights_from_iterator",
+    "validate_weight_reload",
 ]
 
 
@@ -38,6 +39,13 @@ def get_parameter_for_reload(model: nn.Module, name: str) -> nn.Parameter:
     if isinstance(module, BaseLayerWithLoRA):
         module = module.base_layer
     return module.get_parameter(parameter_name)
+
+
+def validate_weight_reload(model: nn.Module) -> None:
+    """Raise if any of the model's modules refuses a weight reload."""
+    for module in model.modules():
+        if isinstance(module, WeightReloadValidator):
+            module.validate_weight_reload()
 
 
 def reload_weights(
@@ -70,9 +78,7 @@ def reload_weights(
         load_config: optional override for `vllm_config.load_config`.
 
     """
-    for module in model.modules():
-        if isinstance(module, WeightReloadValidator):
-            module.validate_weight_reload()
+    validate_weight_reload(model)
 
     # TODO(@kylesayrs): generalize to all runners and loaders
     if weights_iterator is not None:

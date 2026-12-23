@@ -10,6 +10,8 @@ Usage (in the image under test):
 """
 
 import os
+import re
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -173,6 +175,16 @@ def test_name_changes_with_every_key_input(cache_dir, monkeypatch, source_module
     add(aot.cache_symbol_name(KIND, base, [source_module]))
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_121a")
 
+    # CuTeDSL compiles for the GPU it finds when CUTE_DSL_ARCH is unset.
+    monkeypatch.delenv("CUTE_DSL_ARCH")
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    for capability in ((9, 0), (12, 1)):
+        monkeypatch.setattr("torch.cuda.get_device_capability", lambda c=capability: c)
+        add(aot.cache_symbol_name(KIND, base, [source_module]))
+    monkeypatch.setattr("platform.machine", lambda: "other-host")
+    add(aot.cache_symbol_name(KIND, base, [source_module]))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_121a")
+
     monkeypatch.setenv("VLLM_FORK_COMMIT", "def456")
     add(aot.cache_symbol_name(KIND, base, [source_module]))
     fork_file = cache_dir.parent / "FORK_COMMIT"
@@ -189,6 +201,13 @@ def test_name_changes_with_every_key_input(cache_dir, monkeypatch, source_module
     with open(source_module.__file__, "a") as f:
         f.write("Y = 2\n")
     add(aot.cache_symbol_name(KIND, base, [source_module]))
+
+
+def test_versioned_packages_are_distribution_names():
+    """A wrong name reads as "missing" everywhere, so its version never keys."""
+    requirements = (Path(__file__).parents[2] / "requirements" / "cuda.txt").read_text()
+    for package in set(aot._VERSIONED_PACKAGES) - {"vllm"}:
+        assert re.search(rf"^{re.escape(package)}(\[|==)", requirements, re.M)
 
 
 def test_hc_instances_differing_in_rank_or_prefetch(cache_dir, fake_io, monkeypatch):

@@ -10,10 +10,10 @@ with ``cute.runtime.load_module(..., enable_tvm_ffi=True)``. Unset, it only
 calls ``compile_fn()``, so lanes that don't set it behave as before.
 
 The key covers every input baked into the kernel (the caller's ``key_parts``,
-which must include the compile options), the target arch, the versions of the
-packages that generate the code, the fork commit and the source of the
-modules that define the kernel, because a key that missed one of them would
-load a kernel built for something else with no error. Any load or export
+which must include the compile options), the GPU and host architecture, the
+versions of the packages that generate the code, the fork commit and the
+source of the modules that define the kernel, because a key that missed one
+of them would load a kernel built for something else with no error. Any load or export
 failure falls back to compiling, so the cache can only cost time, never a
 boot.
 """
@@ -25,6 +25,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import os
+import platform
 import uuid
 from collections.abc import Callable, Iterable
 from functools import lru_cache
@@ -32,13 +33,22 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import torch
+
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
 CACHE_DIR_ENV = "VLLM_CUTEDSL_AOT_CACHE_DIR"
 FORK_COMMIT_FILE = "/opt/gb10-flash-next/FORK_COMMIT"
-_VERSIONED_PACKAGES = ("vllm", "torch", "tvm_ffi", "nvidia-cutlass-dsl", "quack")
+# Distribution names, not import names.
+_VERSIONED_PACKAGES = (
+    "vllm",
+    "torch",
+    "apache-tvm-ffi",
+    "nvidia-cutlass-dsl",
+    "quack-kernels",
+)
 
 _counters = {"hits": 0, "compiled": 0, "fallbacks": 0}
 
@@ -63,6 +73,15 @@ def _package_versions() -> tuple[tuple[str, str], ...]:
             version = "missing"
         versions.append((package, version))
     return tuple(versions)
+
+
+def _target_arch() -> tuple[str, tuple[int, int] | None, str]:
+    """What the object file is built for: CuTeDSL compiles for CUTE_DSL_ARCH, or
+    for the current GPU when unset, and wraps the kernel in host code."""
+    capability = (
+        torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+    )
+    return os.environ.get("CUTE_DSL_ARCH", ""), capability, platform.machine()
 
 
 def _fork_commit() -> str:
@@ -101,7 +120,7 @@ def cache_symbol_name(
         (
             kind,
             repr(key_parts),
-            os.environ.get("CUTE_DSL_ARCH", ""),
+            _target_arch(),
             _package_versions(),
             _fork_commit(),
             _source_hash(source_modules),

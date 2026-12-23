@@ -106,6 +106,29 @@ def test_block_tables_apply_staged_writes_fuses_kv_groups(monkeypatch):
     assert block_tables.num_blocks.np[2, 0] == 1
 
 
+def test_new_request_clears_longer_previous_row():
+    """State copies index a row by accepted-token counts, so a column past the
+    current request's blocks must read the null block, not a stale block ID."""
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16, 32],
+        max_num_reqs=2,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[8, 8],
+        device=device,
+    )
+    block_tables.append_block_ids(0, ([1, 2, 3, 4, 5], [9]), overwrite=True)
+    block_tables.apply_staged_writes()
+    block_tables.append_block_ids(0, ([6, 7], [10, 11]), overwrite=True)
+    block_tables.append_block_ids(0, ([8], []), overwrite=False)
+    block_tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    assert block_tables.block_tables[0].gpu[0].tolist() == [6, 7, 8] + [0] * 5
+    assert block_tables.block_tables[1].gpu[0].tolist() == [10, 11] + [0] * 6
+    assert block_tables.num_blocks.np[:, 0].tolist() == [3, 2]
+
+
 def test_block_tables_fused_write_spans_multiple_chunks():
     """A fused write longer than one 1024-element chunk is fully copied."""
     device = torch.device("cuda")

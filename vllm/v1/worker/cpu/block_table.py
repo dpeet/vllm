@@ -87,6 +87,9 @@ class CPUBlockTables:
                     f"row capacity ({end} > {row_capacity})"
                 )
             self.block_tables_np[i][req_index, start:end] = block_ids
+            # Clear a longer previous request's tail (see BlockTables).
+            prev_end = self.num_blocks_np[i, req_index]
+            self.block_tables_np[i][req_index, end:prev_end] = 0
             self.num_blocks_np[i, req_index] = end
 
     def gather_block_tables(

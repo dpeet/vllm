@@ -33,6 +33,22 @@ def test_append_block_ids_updates_cpu_tensors_directly() -> None:
     assert block_tables.num_blocks[:, 1].tolist() == [3, 3]
 
 
+def test_new_request_clears_longer_previous_row() -> None:
+    block_tables = CPUBlockTables(
+        block_sizes=[8, 16],
+        max_num_reqs=2,
+        max_num_batched_tokens=8,
+        max_num_blocks_per_group=[4, 4],
+        device=torch.device("cpu"),
+    )
+    block_tables.append_block_ids(1, ([1, 2, 3, 4], [10]), overwrite=True)
+    block_tables.append_block_ids(1, ([5, 6], [11, 12]), overwrite=True)
+
+    assert block_tables.block_tables[0][1].tolist() == [5, 6, 0, 0]
+    assert block_tables.block_tables[1][1].tolist() == [11, 12, 0, 0]
+    assert block_tables.num_blocks[:, 1].tolist() == [2, 2]
+
+
 def test_append_block_ids_rejects_write_past_row_capacity() -> None:
     block_tables = CPUBlockTables(
         block_sizes=[8],

@@ -153,6 +153,10 @@ class BlockTables:
                     f"Block table write for request {req_index}, group {i} exceeds "
                     f"row capacity ({end} > {row_capacity})"
                 )
+            if (num_stale := self.num_blocks.np[i, req_index] - end) > 0:
+                # A new request took over the row: clear the longer previous
+                # request's tail so an out-of-range column reads the null block.
+                block_ids = [*block_ids, *([0] * num_stale)]
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
 

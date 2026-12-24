@@ -104,3 +104,42 @@ def test_non_inplace_keeps_one_state_per_token(name, packed):
     torch.testing.assert_close(out.flatten(0, 1), torch.stack(outs_ref))
     torch.testing.assert_close(states, torch.stack(states_ref))
     torch.testing.assert_close(initial_state, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("name", ["recurrent", "sigmoid"])
+@pytest.mark.parametrize("num_accepted", [1, 2, 3, 4])
+def test_accepted_count_selects_a_slot_of_a_strided_row(name, num_accepted):
+    """The slots of a sequence are the logical row of ssm_state_indices, whatever
+    its strides. A count past that row reads no slot and zeroes the output."""
+    num_tokens = 3
+    inputs = Inputs(1, 2 * num_tokens)
+    # Every second column of a wider table; the others hold a slot that exists,
+    # so that reading one changes the result instead of crashing.
+    table = torch.full((2, 8), 7, dtype=torch.int32)
+    slots = table[:, 1:7:2]
+    slots.copy_(torch.arange(1, 7).view(2, num_tokens))
+    state = torch.rand(8, HV, V, K)
+    before = state.clone()
+
+    out, _ = inputs.run(
+        name,
+        initial_state=state,
+        cu_seqlens=torch.tensor([0, num_tokens, 2 * num_tokens], dtype=torch.int32),
+        ssm_state_indices=slots,
+        num_accepted_tokens=torch.tensor([1, num_accepted], dtype=torch.int32),
+    )
+
+    expected = before.clone()
+    outs_ref = []
+    for i, accepted in enumerate((1, num_accepted)):
+        if accepted > num_tokens:
+            outs_ref += [torch.zeros(HV, V)] * num_tokens
+            continue
+        start = i * num_tokens
+        o, s = inputs.reference(
+            before[slots[i, accepted - 1]], start, start + num_tokens
+        )
+        outs_ref += o
+        expected[slots[i].long()] = torch.stack(s)
+    torch.testing.assert_close(out.flatten(0, 1), torch.stack(outs_ref))
+    torch.testing.assert_close(state, expected)

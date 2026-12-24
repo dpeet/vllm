@@ -49,6 +49,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     BV: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
+    num_indices_tok: tl.constexpr,  # state slots per sequence
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
@@ -110,7 +111,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 i_t = 0
             # Load state index and check for invalid entries.
             # ``i_t`` is ``num_accepted_tokens - 1`` and is otherwise unbounded
-            # against a ``stride_indices_seq``-column tensor: a zero accepted
+            # against a ``num_indices_tok``-column tensor: a zero accepted
             # count gives ``i_t == -1`` (a read before this request's row, and
             # before the tensor for ``i_n == 0``); a stale or too-large count
             # reads past the row. The ``state_idx <= 0`` guard below only rejects
@@ -119,9 +120,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             # and faults the SM. Mask the load to the row; ``other=0`` falls into
             # the invalid-state path below, which also returns before the
             # ``final_state_idx`` load later.
-            idx_in_row = (i_t >= 0) & (i_t < stride_indices_seq)
+            idx_in_row = (i_t >= 0) & (i_t < num_indices_tok)
             state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t,
+                ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok,
                 mask=idx_in_row,
                 other=0,
             ).to(tl.int64)
@@ -178,7 +179,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         if INPLACE_FINAL_STATE:
             # Load state index and check for invalid entries
             final_state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t
+                ssm_state_indices + i_n * stride_indices_seq + i_t * stride_indices_tok
             ).to(tl.int64)
             # Only store if state index is valid (not NULL_BLOCK_ID=0)
             if final_state_idx > 0:
@@ -258,10 +259,12 @@ def fused_sigmoid_gating_delta_rule_update(
     stride_final_state_token = final_state.stride(0)
 
     if ssm_state_indices is None:
-        stride_indices_seq, stride_indices_tok = 1, 1
+        num_indices_tok, stride_indices_seq, stride_indices_tok = 1, 1, 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+        num_indices_tok = stride_indices_tok = 1
+        stride_indices_seq = ssm_state_indices.stride(0)
     else:
+        num_indices_tok = ssm_state_indices.shape[1]
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
     grid = (NK, NV, N * HV)
@@ -293,6 +296,7 @@ def fused_sigmoid_gating_delta_rule_update(
         BV=BV,
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
+        num_indices_tok=num_indices_tok,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
         INPLACE_FINAL_STATE=inplace_final_state,

@@ -62,10 +62,12 @@ def fused_recurrent_kda_fwd(
     stride_final_state_token = final_state.stride(0)
 
     if ssm_state_indices is None:
-        stride_indices_seq, stride_indices_tok = 1, 1
+        num_indices_tok, stride_indices_seq, stride_indices_tok = 1, 1, 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+        num_indices_tok = stride_indices_tok = 1
+        stride_indices_seq = ssm_state_indices.stride(0)
     else:
+        num_indices_tok = ssm_state_indices.shape[1]
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
     grid = (NK, NV, N * HV)
@@ -93,6 +95,7 @@ def fused_recurrent_kda_fwd(
         BV=BV,
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
+        num_indices_tok=num_indices_tok,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
         IS_BETA_HEADWISE=beta.ndim == v.ndim,

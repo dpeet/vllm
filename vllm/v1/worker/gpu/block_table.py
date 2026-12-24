@@ -102,6 +102,8 @@ class BlockTables:
             torch.zeros_like(b.gpu) for b in self.block_tables
         ]
         self._num_dirty_rows = 0
+        # No row of the forward-pass tables holds a block past this column.
+        self._num_dirty_blocks = 0
 
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
@@ -207,10 +209,14 @@ class BlockTables:
             out_ptrs = self.input_block_table_ptrs
             num_rows = max(num_rows, self._num_dirty_rows)
             self._num_dirty_rows = num_reqs
+            num_dirty_blocks = self._num_dirty_blocks
+            self._num_dirty_blocks = int(self.num_blocks.np.max())
         else:
+            num_dirty_blocks = max(bt.shape[1] for bt in out)
             assert out_ptrs is not None
             assert len(out) == self.num_kv_cache_groups
-        # Also clear rows left by a larger batch in the shared buffer.
+        # Also clear rows left by a larger batch in the shared buffer, and what a
+        # longer request left past the blocks of a row's new request.
         _gather_block_tables_kernel[(self.num_kv_cache_groups, num_rows)](
             idx_mapping,
             self.block_table_ptrs,
@@ -219,6 +225,7 @@ class BlockTables:
             self.num_blocks.gpu,
             self.num_blocks.gpu.stride(0),
             num_reqs,
+            num_dirty_blocks,
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
@@ -241,6 +248,7 @@ class BlockTables:
             block_table[:num_rows].zero_()
         # Profiling may populate the returned rows with valid block IDs.
         self._num_dirty_rows = num_reqs
+        self._num_dirty_blocks = max(bt.shape[1] for bt in self.input_block_tables)
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
 
     def compute_slot_mappings(
@@ -288,7 +296,7 @@ class BlockTables:
         return self.slot_mappings[:, :num_tokens]
 
 
-@triton.jit(do_not_specialize=["num_reqs"])
+@triton.jit(do_not_specialize=["num_reqs", "num_dirty_blocks"])
 def _gather_block_tables_kernel(
     batch_idx_to_req_idx,  # [batch_size]
     src_block_table_ptrs,  # [num_kv_cache_groups]
@@ -297,6 +305,7 @@ def _gather_block_tables_kernel(
     num_blocks_ptr,  # [num_kv_cache_groups, max_num_reqs]
     num_blocks_stride,
     num_reqs,  # actual number of requests (for padding)
+    num_dirty_blocks,  # columns a row may hold from the previous gather
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
@@ -337,14 +346,15 @@ def _gather_block_tables_kernel(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
         )
 
-    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+    row_end = tl.maximum(num_blocks, tl.minimum(num_dirty_blocks, max_num_blocks))
+    for i in tl.range(0, row_end, BLOCK_SIZE):
         offset = i + tl.arange(0, BLOCK_SIZE)
         block_ids = tl.load(
             src_row_ptr + offset,
             mask=(offset >= num_null) & (offset < num_blocks),
             other=0,
         )
-        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < row_end)
 
 
 @triton.jit

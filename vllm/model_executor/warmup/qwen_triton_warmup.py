@@ -49,8 +49,6 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
-    # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
-    post_conv_g_exp: bool = False
     # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
     replayssm_cache: tuple[torch.Tensor, ...] | None = None
     # (state, d, k, g, ring_start, num_committed) of a ReplaySSM layer that
@@ -157,7 +155,6 @@ def _qwen_gdn_warmup_config(
             fused_spec_decode=bool(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
-            post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
             replayssm_cache=replayssm_cache,
             replayssm_verify=(
                 (
@@ -272,7 +269,7 @@ def _warm_fused_post_conv_kernel(
             config.k,
             config.v,
             apply_l2norm=True,
-            output_g_exp=config.post_conv_g_exp,
+            output_g_exp=False,
         )
         if current_platform.is_rocm():
             # g and beta of AITER's fused GDN prefill.

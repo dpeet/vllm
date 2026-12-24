@@ -134,7 +134,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
-            p_h0 = h0 + bos * HV * V * K
+            p_h0 = h0 + i_n.to(tl.int64) * stride_init_state_token
         p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
@@ -223,6 +223,10 @@ def fused_sigmoid_gating_delta_rule_update(
     Fused triton implementation of sigmoid gating delta rule update.
     This function uses a single fused kernel that combines both sigmoid gating
     computation and the recurrent delta rule update for better performance.
+
+    `initial_state` holds one state per sequence, or the pool that
+    `ssm_state_indices` selects from. The returned state is `initial_state` when
+    stored in-place, else the state after every token, `[B * T, HV, V, K]`.
     """
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
@@ -248,7 +252,7 @@ def fused_sigmoid_gating_delta_rule_update(
     if inplace_final_state:
         final_state = initial_state
     else:
-        final_state = q.new_empty(T, HV, V, K, dtype=initial_state.dtype)
+        final_state = q.new_empty(B * T, HV, V, K, dtype=initial_state.dtype)
 
     stride_init_state_token = initial_state.stride(0)
     stride_final_state_token = final_state.stride(0)

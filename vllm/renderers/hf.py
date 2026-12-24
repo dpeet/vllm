@@ -66,6 +66,7 @@ from vllm.utils.func_utils import supports_kw
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
+from .segment_cache import MessageTokenCache
 from .types import LiteralChatTemplate
 
 if TYPE_CHECKING:
@@ -1165,15 +1166,23 @@ _T = TypeVar("_T", bound=TokenizerLike)
 class BaseHfRenderer(BaseRenderer[_T]):
     """Shared tokenization and echo reconstruction for HF-family renderers."""
 
+    def __init__(self, config: VllmConfig, tokenizer: _T | None) -> None:
+        super().__init__(config, tokenizer)
+        self._message_token_cache = MessageTokenCache()
+
     def _tokenize_prompt(
         self, prompt: TextPrompt, params: TokenizeParams
     ) -> TokensPrompt:
-        return tokenize_prompt(
-            self.get_tokenizer(),
-            prompt,
-            params,
-            want_offsets=self._wants_offsets(prompt, params),
-        )
+        tokenizer = self.get_tokenizer()
+        want_offsets = self._wants_offsets(prompt, params)
+        # A truncated prompt may need the mask that only the tokenizer gives.
+        if not want_offsets and params.truncate_prompt_tokens is None:
+            ids = self._message_token_cache.encode(
+                tokenizer, prompt["prompt"], params.get_encode_kwargs()
+            )
+            if ids is not None:
+                return self._build_tokens_prompt(ids, prompt)
+        return tokenize_prompt(tokenizer, prompt, params, want_offsets=want_offsets)
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:
         return detokenize_prompt(self.get_tokenizer(), prompt)

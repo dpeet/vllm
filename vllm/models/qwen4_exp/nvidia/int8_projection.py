@@ -80,6 +80,12 @@ def enabled_shapes() -> set[tuple[int, int]]:
 def pack_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Symmetric 8-bit codes, four to an int32 with an offset of 128, and one
     scale per `GROUP_SIZE` weights of a row."""
+    # By slices: the LM head in FP32 alone is 2.4 GiB, too much on an 80 GB card.
+    parts = [_pack_rows(rows) for rows in weight.split(8192)]
+    return torch.cat([p for p, _ in parts]), torch.cat([s for _, s in parts])
+
+
+def _pack_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     groups = weight.float().unflatten(1, (-1, GROUP_SIZE))
     scale = (groups.abs().amax(-1) / 127).clamp_min(1e-12).to(torch.bfloat16)
     codes = (groups / scale.float()[..., None]).round().clamp(-127, 127)

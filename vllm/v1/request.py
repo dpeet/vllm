@@ -255,6 +255,9 @@ class Request:
 
         self.has_failed_kv_load = False
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
+        # Bounds the local hit only, set by the scheduler until it admits the
+        # request.
+        self.admission_cache_hit_limit: int | None = None
 
         # Used for streaming
         self.resumable = resumable
@@ -364,7 +367,12 @@ class Request:
     def get_max_cache_hit_length(self, bound: int | None = None) -> int:
         """Longest prefix cache hit allowed, optionally tightened by bound."""
         # The last token is always recomputed to produce logits.
-        limits = (self.num_tokens - 1, self.prefix_cache_hit_limit, bound)
+        limits = (
+            self.num_tokens - 1,
+            self.prefix_cache_hit_limit,
+            self.admission_cache_hit_limit,
+            bound,
+        )
         return min(limit for limit in limits if limit is not None)
 
     @property

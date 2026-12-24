@@ -1729,11 +1729,12 @@ class Scheduler(SchedulerInterface):
                         # The CoW sources of a sub-block hit come on top of the
                         # request's own blocks. In an empty pool no block will
                         # ever free up for them: retry with a whole-block hit.
-                        request.prefix_cache_hit_limit = round_down(
+                        request.admission_cache_hit_limit = round_down(
                             num_new_local_computed_tokens, self.block_size
                         )
                     stopped_on_kv = True
                     break
+                request.admission_cache_hit_limit = None
 
                 if num_recyclable_hit_blocks:
                     for parked in self._parked_reservations:

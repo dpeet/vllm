@@ -127,6 +127,43 @@ def test_idle_engine_runs_every_request_startup_accepts(
             run(f"req-{prefix}-{length}", tokens[:prefix] + suffix, 6)
 
 
+@pytest.mark.parametrize("prefix_len, whole_block_hit", [(68, 0), (196, 128)])
+def test_whole_block_fallback_bounds_only_the_local_hit_until_admission(
+    prefix_len, whole_block_hit, request
+):
+    """The fallback must not turn off the request's external KV reads, nor bound
+    its lookup after a later preemption."""
+    init_none_hash(sha256)
+    hash_block_size = 64
+    scheduler = _make_scheduler(["full", "mamba"], hash_block_size, 0, 1, 1024)
+    request.addfinalizer(scheduler.shutdown)
+    tokens = list(range(1000, 1300))
+    seed, req = (
+        Request(
+            request_id=name,
+            prompt_token_ids=prompt,
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=max_tokens, ignore_eos=True),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(hash_block_size, sha256),
+        )
+        for name, prompt, max_tokens in (
+            ("seed", tokens[:prefix_len], 1),
+            ("req", tokens[:prefix_len] + [t + 10**6 for t in tokens[prefix_len:]], 6),
+        )
+    )
+    assert _run_alone(scheduler, seed, 0)
+
+    scheduler.add_request(req)
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert req.get_max_cache_hit_length() == whole_block_hit
+    assert not req.skip_reading_external_kv
+
+    assert scheduler.schedule().num_scheduled_tokens
+    assert req.get_max_cache_hit_length() == req.num_tokens - 1
+    assert not req.skip_reading_external_kv
+
+
 @pytest.mark.parametrize(
     ("num_prompt", "num_output"),
     [

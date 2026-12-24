@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -557,6 +558,20 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
 
 
+def default_draft_vocab(vllm_config: VllmConfig) -> int:
+    """The draft vocabulary without QWEN4EXP_DRAFT_VOCAB; 0 is the full one.
+
+    Reduced only where it has been served: Qwen3.8-Flash-Next on Hopper. The id
+    tables were counted with its tokenizer.
+    """
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    target = speculative_config.target_model_config.hf_config
+    if target.model_type == "qwen4_exp" and current_platform.is_device_capability(90):
+        return 65536
+    return 0
+
+
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DFlash2SpeculatorConfig
@@ -578,7 +593,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         # Draft from fewer ids: the frequent ones where draft_vocab_tables has a table
         # of that size, else [0, limit) as the Qwen4Exp MTP drafter does. The head's
         # weight read shrinks with it, and the target still verifies every token.
-        self._draft_vocab_limit = int(os.environ.get("QWEN4EXP_DRAFT_VOCAB", "0"))
+        raw = os.environ.get("QWEN4EXP_DRAFT_VOCAB")
+        self._draft_vocab_requested = raw is not None
+        self._draft_vocab_limit = (
+            int(raw) if raw is not None else default_draft_vocab(vllm_config)
+        )
         if not 0 <= self._draft_vocab_limit <= self.config.vocab_size:
             raise ValueError(
                 "QWEN4EXP_DRAFT_VOCAB must be between 0 and the vocabulary size "
@@ -603,7 +622,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         # torch counts FP8 as floating point, so name the dtypes.
         plain = (torch.bfloat16, torch.float16, torch.float32)
         if head.tp_size > 1 or head.weight.dtype not in plain:
-            raise ValueError("QWEN4EXP_DRAFT_VOCAB needs a plain LM head on one GPU")
+            if self._draft_vocab_requested:
+                raise ValueError(
+                    "QWEN4EXP_DRAFT_VOCAB needs a plain LM head on one GPU"
+                )
+            logger.info("DFlash2: full draft vocabulary, the LM head is not plain")
+            self._draft_vocab_limit, self._draft_ids = 0, None
+            return head
         weight = head.weight[: self._draft_vocab_limit]
         if self._draft_ids is not None:
             if self._draft_weight is None:

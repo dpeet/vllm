@@ -45,11 +45,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULTS = {
-    "QWEN4EXP_FUSED_ROUTE": "0",
-    "QWEN4EXP_FUSED_REDUCE": "0",
-    "QWEN4EXP_EXPERT_EARLY": "0",
-    "QWEN4EXP_EXPERT_TILES": "0",
-    "QWEN4EXP_GEMM_EARLY": "0",
+    "QWEN4EXP_FUSED_ROUTE": "1",
+    "QWEN4EXP_FUSED_REDUCE": "1",
+    "QWEN4EXP_EXPERT_EARLY": "1",
+    "QWEN4EXP_EXPERT_TILES": "1",
+    "QWEN4EXP_GEMM_EARLY": "1",
 }
 
 # The route kernel is one CTA with a warp per token, and a CTA holds 32 warps.

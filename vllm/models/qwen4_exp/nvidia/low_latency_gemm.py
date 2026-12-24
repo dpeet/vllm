@@ -9,7 +9,6 @@ standard linear implementation.
 
 import functools
 import json
-import os
 from typing import Any
 
 import torch
@@ -29,6 +28,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
+
+from .hopper_plans import plan_setting
 
 logger = init_logger(__name__)
 
@@ -1142,8 +1143,8 @@ def parse_extra_gemm_plans(raw: str) -> GemmPlans:
 
 @functools.cache
 def _extra_gemm_plans() -> GemmPlans:
-    """The parsed environment variable, read once per process; empty when unset."""
-    raw = os.environ.get(EXTRA_GEMM_PLANS_ENV, "").strip()
+    """The parsed setting, read once per process; empty when unset."""
+    raw = plan_setting(EXTRA_GEMM_PLANS_ENV)
     if not raw:
         return {}
     plans = parse_extra_gemm_plans(raw)

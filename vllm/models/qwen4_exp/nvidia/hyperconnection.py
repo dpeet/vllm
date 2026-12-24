@@ -22,7 +22,7 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
-import os
+import functools
 
 import torch
 from torch import nn
@@ -39,6 +39,7 @@ from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from .hopper_plans import plan_setting
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
     SM100_DOWN_MIN_M,
@@ -59,10 +60,14 @@ from .ops.hc import (
     hc_up_gate_mix_triton_supported,
 )
 
-# Most rows that use the fused up projection + gate mix on SM90; it takes 32.
-SM90_UP_FUSED_MAX_M = int(os.environ.get("QWEN4EXP_HC_UP_FUSED_MAX_ROWS", "16"))
-if not 1 <= SM90_UP_FUSED_MAX_M <= 32:
-    raise ValueError("QWEN4EXP_HC_UP_FUSED_MAX_ROWS must be between 1 and 32")
+
+@functools.cache
+def sm90_up_fused_max_rows() -> int:
+    """Most rows that use the fused up projection + gate mix on SM90."""
+    rows = int(plan_setting("QWEN4EXP_HC_UP_FUSED_MAX_ROWS") or 16)
+    if not 1 <= rows <= 32:  # the kernel takes 32
+        raise ValueError("QWEN4EXP_HC_UP_FUSED_MAX_ROWS must be between 1 and 32")
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +181,9 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix_triton = not batch_invariant and (
             hc_up_gate_mix_triton_supported(w_up, self.hc_count)
         )
+        self._sm90_up_fused_max_m = (
+            sm90_up_fused_max_rows() if current_platform.is_device_capability(90) else 0
+        )
         self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
             (self.hidden_size, self.hc_lowrank), 9
         )
@@ -270,7 +278,10 @@ class GatedResidual(nn.Module):
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm90:
-            if self._use_hc_up_gate_mix_small_m and num_tokens <= SM90_UP_FUSED_MAX_M:
+            if (
+                self._use_hc_up_gate_mix_small_m
+                and num_tokens <= self._sm90_up_fused_max_m
+            ):
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)

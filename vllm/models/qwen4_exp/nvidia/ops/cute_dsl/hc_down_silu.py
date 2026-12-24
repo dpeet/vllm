@@ -15,7 +15,6 @@ kernel (`hc_down_silu_sm100`); elsewhere it uses its Linear module.
 
 import json
 import logging
-import os
 import sys
 from collections.abc import Iterable
 from functools import lru_cache, partial
@@ -48,11 +47,8 @@ _SM120F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
 # trigger]).
 CompileKey = tuple[Any, ...]
 
-# Rows -> compile key on SM90 for K = 10240 (hidden 2560), measured on H200
-# between the real combine+norm and up + gate mix. Rows not listed keep the
-# default dispatch.
-SM90_PLANS: dict[int, CompileKey] = {}
-# The same table as JSON, because the fastest plans differ between GPUs.
+# Plans by row count on SM90 for K = 10240 (hidden 2560). Rows not listed keep
+# the default dispatch. See `hopper_plans.py`.
 SM90_PLANS_ENV = "QWEN4EXP_HC_DOWN_PLANS"
 _PLAN_FIELDS = {
     "fma": {"threads": int, "ahead": int, "regs": int, "early": bool},
@@ -103,8 +99,10 @@ class HcDownSiluGemm:
         )
         self._sm90_plans: dict[int, CompileKey] = {}
         if k == 10240 and current_platform.is_device_capability(90):
-            raw = os.environ.get(SM90_PLANS_ENV)
-            self._sm90_plans = parse_sm90_plans(raw) if raw else SM90_PLANS
+            from ...hopper_plans import plan_setting
+
+            if raw := plan_setting(SM90_PLANS_ENV):
+                self._sm90_plans = parse_sm90_plans(raw)
             logger.info("HC down projection plans: %s", self._sm90_plans)
         self._compiled: dict[CompileKey, Any] = {}
         self._warmup_m: set[int] = set()

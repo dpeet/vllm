@@ -12,7 +12,7 @@ environment, which falls back to `_DEFAULTS`:
 - `QWEN4EXP_EXPERT_EARLY`: the expert GEMMs and the activation between them
   launch while the kernel before each one still runs (PDL).
 - `QWEN4EXP_EXPERT_TILES`: measured Humming tiles for the expert GEMMs, from
-  `QWEN4EXP_EXPERT_TILE_PLANS` or else `EXPERT_TILES`.
+  `QWEN4EXP_EXPERT_TILE_PLANS` (see `hopper_plans.py`).
 - `QWEN4EXP_GEMM_EARLY`: the skinny BF16 GEMMs let the next kernel launch once
   their inputs are ready (used in `skinny_gemm.py`).
 
@@ -33,6 +33,8 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.platforms import current_platform
+
+from .hopper_plans import plan_setting
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import (
@@ -62,8 +64,7 @@ MAX_TILE_ROWS = 1 << 16
 
 # sublayer -> (first row count, last row count, Humming tuning config)
 ExpertTiles = dict[str, list[tuple[int, int, dict[str, Any]]]]
-EXPERT_TILES: ExpertTiles = {"w13": [], "w2": []}
-# The same table as JSON, because the fastest tiles differ between GPUs.
+EXPERT_GEMMS = ("w13", "w2")
 EXPERT_TILE_PLANS_ENV = "QWEN4EXP_EXPERT_TILE_PLANS"
 
 # Selection and weights follow `topkGating` with FULL_WARP_SELECT in
@@ -360,10 +361,10 @@ def parse_expert_tiles(raw: str) -> ExpertTiles:
         tiles = json.loads(raw)
     except ValueError as e:
         raise fail(f"not valid JSON: {e}") from None
-    if not isinstance(tiles, dict) or not tiles or set(tiles) - set(EXPERT_TILES):
-        raise fail(f"expected an object with the keys {sorted(EXPERT_TILES)}")
+    if not isinstance(tiles, dict) or not tiles or set(tiles) - set(EXPERT_GEMMS):
+        raise fail(f"expected an object with the keys {sorted(EXPERT_GEMMS)}")
     table: ExpertTiles = {}
-    for name in EXPERT_TILES:
+    for name in EXPERT_GEMMS:
         table[name], covered = [], set()
         for entry in tiles.get(name, []):
             try:
@@ -424,10 +425,12 @@ def launch_early(table: list) -> list:
 
 
 def _install_tuning(experts: "HummingIndexedExperts", on: list[str]) -> None:
-    raw = os.environ.get(EXPERT_TILE_PLANS_ENV)
-    for name, tiles in (parse_expert_tiles(raw) if raw else EXPERT_TILES).items():
+    raw = plan_setting(EXPERT_TILE_PLANS_ENV)
+    plans = parse_expert_tiles(raw) if raw else {}
+    for name in EXPERT_GEMMS:
         table = getattr(experts, f"{name}_tuning_config")
         if "QWEN4EXP_EXPERT_TILES" in on:
+            tiles = plans.get(name, [])
             table = merge_tiles(tiles, table)
             logger.info_once("Expert GEMM %s: %d tile plans", name, len(tiles))
         if "QWEN4EXP_EXPERT_EARLY" in on:

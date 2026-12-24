@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import SkinnyGemmConfig
+from vllm.models.qwen4_exp.nvidia import hopper_plans
 from vllm.models.qwen4_exp.nvidia import low_latency_gemm as gemm
 
 SM90 = (9, 0)
@@ -25,6 +26,7 @@ OVERRIDE = dict(
 @pytest.fixture(autouse=True)
 def hopper(monkeypatch):
     monkeypatch.setattr(gemm.current_platform, "get_device_capability", lambda: SM90)
+    monkeypatch.setattr(hopper_plans, "_file_settings", dict)
     monkeypatch.delenv(gemm.EXTRA_GEMM_PLANS_ENV, raising=False)
     gemm._extra_gemm_plans.cache_clear()
     gemm._merge_extra_gemm_plans.cache_clear()

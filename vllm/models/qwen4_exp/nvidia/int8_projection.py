@@ -10,6 +10,7 @@ batches keep the BF16 weight, which stays loaded.
 
 import json
 import os
+from typing import Any
 
 import torch
 
@@ -29,16 +30,40 @@ GROUP_SIZE = 128
 # BF16's own output error is about 0.0017 and INT8's about 0.01 on the
 # checkpoint's weights, so more than this means a wrongly packed weight.
 MAX_ERROR = 0.03
-_PLAN = {
-    "mma_type": "mma",
-    "use_stream_k": False,
-    "use_f16_accum": False,
-    "num_stages": 3,
-    "num_ctas_per_sm": 4,
+
+
+def _plan(
+    block: tuple[int, int, int], warp: tuple[int, int, int], stages: int, per_sm: int
+) -> dict[str, Any]:
+    return {
+        "mma_type": "mma",
+        "use_stream_k": False,
+        "use_f16_accum": False,
+        "block_shape": list(block),
+        "warp_shape": list(warp),
+        "num_stages": stages,
+        "num_ctas_per_sm": per_sm,
+    }
+
+
+# Projection name -> plan up to 8 rows, plan up to `MAX_ROWS`: the fastest of
+# up to 200 layouts at 4 to 7 and 20 to 24 rows on an H100, without the
+# stream-K ones, which sum in random order. None: BF16 is faster there.
+PLANS: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {
+    "gdn_in": (
+        _plan((8, 64, 128), (8, 32, 64), 3, 4),
+        _plan((32, 64, 128), (16, 64, 64), 3, 4),
+    ),
+    "attn_in": (
+        _plan((8, 64, 128), (8, 32, 64), 3, 2),
+        _plan((32, 64, 128), (16, 64, 64), 3, 2),
+    ),
+    "out": (_plan((8, 64, 256), (8, 32, 64), 4, 1), None),
+    "head": (
+        _plan((8, 128, 64), (8, 32, 64), 3, 2),
+        _plan((32, 64, 128), (16, 64, 64), 3, 4),
+    ),
 }
-# Fastest of 108 to 200 layouts per shape at 4 to 7 and 20 to 24 rows (H100).
-SMALL_PLAN = _PLAN | {"block_shape": [8, 64, 128], "warp_shape": [8, 32, 64]}
-LARGE_PLAN = _PLAN | {"block_shape": [32, 64, 128], "warp_shape": [16, 64, 64]}
 
 
 def enabled_names() -> list[str]:
@@ -80,6 +105,9 @@ class Int8Projection:
         )
 
         self.shape_n, self.shape_k = weight.shape
+        name = next(n for n, shape in SHAPES.items() if shape == tuple(weight.shape))
+        self.small_plan, self.large_plan = PLANS[name]
+        self.max_rows = MAX_ROWS if self.large_plan else 8
         packed, scale = pack_int8(weight)
         schema, tensors = BaseWeightSchema.from_config(
             {
@@ -118,7 +146,7 @@ class Int8Projection:
                 "gemm_type": "dense",
             }
         )
-        for plan in (SMALL_PLAN, LARGE_PLAN):
+        for plan in filter(None, (self.small_plan, self.large_plan)):
             HummingKernel.prepare_kernels(
                 self.config.to_str(), self.compute, json.dumps(plan), weight.device
             )
@@ -127,7 +155,7 @@ class Int8Projection:
     def takes(self, x: torch.Tensor) -> bool:
         return (
             x.dim() == 2
-            and 0 < x.shape[0] <= MAX_ROWS
+            and 0 < x.shape[0] <= self.max_rows
             and x.shape[1] == self.shape_k
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
@@ -147,13 +175,15 @@ class Int8Projection:
             outputs=out,
             locks=self.locks,
             compute_config=self.compute,
-            tuning_config=json.dumps(SMALL_PLAN if x.shape[0] <= 8 else LARGE_PLAN),
+            tuning_config=json.dumps(
+                self.small_plan if x.shape[0] <= 8 else self.large_plan
+            ),
             use_pdl=False,
         )
         return out
 
     def _check(self, weight: torch.Tensor) -> None:
-        for rows in (5, 28):
+        for rows in (5, self.max_rows):
             gen = torch.Generator(weight.device).manual_seed(rows)
             x = torch.randn(rows, self.shape_k, device=weight.device, generator=gen)
             x = x.to(torch.bfloat16)

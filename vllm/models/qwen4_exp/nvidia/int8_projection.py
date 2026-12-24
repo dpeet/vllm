@@ -41,8 +41,12 @@ SMALL_PLAN = _PLAN | {"block_shape": [8, 64, 128], "warp_shape": [8, 32, 64]}
 LARGE_PLAN = _PLAN | {"block_shape": [32, 64, 128], "warp_shape": [16, 64, 64]}
 
 
+def enabled_names() -> list[str]:
+    return [n for n in os.environ.get("QWEN4EXP_INT8_PROJ", "").split(",") if n]
+
+
 def enabled_shapes() -> set[tuple[int, int]]:
-    names = [n for n in os.environ.get("QWEN4EXP_INT8_PROJ", "").split(",") if n]
+    names = enabled_names()
     if unknown := set(names) - set(SHAPES):
         raise ValueError(f"QWEN4EXP_INT8_PROJ: unknown {sorted(unknown)}")
     return {SHAPES[n] for n in names}
@@ -171,7 +175,7 @@ def make_int8_copy(weight: torch.Tensor) -> Int8Projection | None:
         return None
     logger.info_once(
         "INT8 decode copies of BF16 projections: %s",
-        os.environ["QWEN4EXP_INT8_PROJ"],
+        ", ".join(enabled_names()),
     )
     return Int8Projection(weight)
 
